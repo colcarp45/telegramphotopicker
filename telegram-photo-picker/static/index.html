@@ -1,0 +1,1071 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Telegram Photo Picker & Rewards</title>
+  <style>
+    :root {
+      --bg: #f6f7f9;
+      --surface: #ffffff;
+      --border: #e2e6ec;
+      --text: #161b22;
+      --muted: #656d76;
+      --accent: #2563eb;
+      --accent-hover: #1d4ed8;
+      --accent-soft: #eff6ff;
+      --green: #15803d;
+      --green-soft: #dcfce7;
+      --amber: #b45309;
+      --amber-soft: #fef3c7;
+      --purple: #6d28d9;
+      --purple-soft: #f3e8ff;
+      --danger: #dc2626;
+      --radius: 14px;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding-bottom: 110px;
+    }
+    header {
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      padding: 16px 24px 0;
+      position: sticky;
+      top: 0;
+      z-index: 20;
+    }
+    .header-inner {
+      max-width: 1160px;
+      margin: 0 auto;
+    }
+    .header-top {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      padding-bottom: 14px;
+    }
+    h1 { margin: 0; font-size: 20px; font-weight: 700; }
+    .subtitle { font-size: 13px; color: var(--muted); margin-top: 2px; }
+    .stats {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .pill {
+      font-size: 13px;
+      font-weight: 600;
+      padding: 6px 12px;
+      border-radius: 999px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+    }
+    .pill.today { background: var(--green-soft); color: var(--green); border-color: #bbf7d0; }
+    .pill.reward { background: var(--purple-soft); color: var(--purple); border-color: #ddd6fe; }
+    .tabs {
+      display: flex;
+      gap: 6px;
+    }
+    .tab-btn {
+      appearance: none;
+      border: none;
+      background: transparent;
+      padding: 10px 16px;
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--muted);
+      cursor: pointer;
+      border-bottom: 2px solid transparent;
+    }
+    .tab-btn.active {
+      color: var(--accent);
+      border-bottom-color: var(--accent);
+    }
+    .btn {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      font-size: 13px;
+      font-weight: 600;
+      padding: 8px 14px;
+      border-radius: 10px;
+      cursor: pointer;
+      transition: background 0.15s, border-color 0.15s;
+    }
+    .btn:hover { background: var(--bg); }
+    .btn.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+    .btn.primary:hover { background: var(--accent-hover); }
+    .btn.primary:disabled { opacity: 0.5; cursor: not-allowed; }
+    .btn.sm { padding: 5px 10px; font-size: 12px; }
+    .btn.danger { color: var(--danger); }
+    main {
+      max-width: 1160px;
+      margin: 20px auto;
+      padding: 0 24px;
+    }
+    .view-panel { display: none; }
+    .view-panel.active { display: block; }
+    .banner {
+      background: var(--amber-soft);
+      border: 1px solid #fde68a;
+      color: var(--amber);
+      padding: 12px 16px;
+      border-radius: 12px;
+      font-size: 13px;
+      margin-bottom: 18px;
+      display: none;
+    }
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+    .controls { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+    select, input[type="text"], input[type="number"] {
+      padding: 8px 12px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      font-size: 13px;
+      color: var(--text);
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+      gap: 16px;
+    }
+    .card {
+      background: var(--surface);
+      border: 2px solid var(--border);
+      border-radius: var(--radius);
+      overflow: hidden;
+      cursor: pointer;
+      transition: transform 0.12s, border-color 0.15s, box-shadow 0.15s;
+      position: relative;
+      display: flex;
+      flex-direction: column;
+    }
+    .card:hover { transform: translateY(-2px); box-shadow: 0 6px 18px rgba(0,0,0,0.06); }
+    .card.selected {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px var(--accent-soft);
+    }
+    .thumb-wrap {
+      aspect-ratio: 4 / 3;
+      background: #e9edf2;
+      position: relative;
+      overflow: hidden;
+    }
+    .thumb-wrap img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .select-badge {
+      position: absolute;
+      top: 10px;
+      left: 10px;
+      width: 28px;
+      height: 28px;
+      border-radius: 50%;
+      background: rgba(255,255,255,0.92);
+      border: 2px solid #cbd5e1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 13px;
+      font-weight: 700;
+      color: #fff;
+    }
+    .card.selected .select-badge { background: var(--accent); border-color: var(--accent); }
+    .delete-btn {
+      position: absolute;
+      top: 10px;
+      right: 10px;
+      background: rgba(22, 27, 34, 0.72);
+      color: #fff;
+      border: none;
+      border-radius: 8px;
+      padding: 4px 8px;
+      font-size: 11px;
+      cursor: pointer;
+      opacity: 0;
+      transition: opacity 0.15s;
+    }
+    .card:hover .delete-btn { opacity: 1; }
+    .delete-btn:hover { background: var(--danger); }
+    .meta { padding: 12px; display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; }
+    .meta-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+    .uploader { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .tag {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 999px;
+      white-space: nowrap;
+    }
+    .tag.never { background: var(--accent-soft); color: var(--accent); }
+    .tag.today { background: var(--green-soft); color: var(--green); }
+    .tag.past { background: var(--bg); color: var(--muted); }
+    .tag.verify { background: var(--purple-soft); color: var(--purple); }
+    .tag.rarity-basic { background: #eef2f6; color: #475569; }
+    .tag.rarity-uncommon { background: #dcfce7; color: #15803d; }
+    .tag.rarity-rare { background: #fef3c7; color: #b45309; }
+    .last-sent { color: var(--muted); font-size: 12px; }
+    .empty {
+      text-align: center;
+      padding: 48px 20px;
+      background: var(--surface);
+      border: 1px dashed var(--border);
+      border-radius: var(--radius);
+      color: var(--muted);
+    }
+    .panel-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+      gap: 18px;
+      margin-bottom: 18px;
+    }
+    .box {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px;
+    }
+    .box h2 { margin: 0 0 12px; font-size: 16px; }
+    .form-row { display: flex; gap: 10px; flex-wrap: wrap; align-items: flex-end; margin-bottom: 12px; }
+    .field { display: flex; flex-direction: column; gap: 4px; flex: 1; min-width: 110px; }
+    .field label { font-size: 12px; color: var(--muted); font-weight: 600; }
+    .list-stack { display: flex; flex-direction: column; gap: 10px; }
+    .list-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 12px;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      font-size: 13px;
+    }
+    .list-item.inactive { opacity: 0.55; }
+    .list-item img { width: 48px; height: 48px; border-radius: 8px; object-fit: cover; flex-shrink: 0; }
+    .item-actions { display: flex; gap: 6px; align-items: center; flex-shrink: 0; }
+    .action-bar {
+      position: fixed;
+      bottom: 18px;
+      left: 50%;
+      transform: translateX(-50%);
+      width: min(920px, calc(100% - 32px));
+      background: #161b22;
+      color: #fff;
+      border-radius: 16px;
+      padding: 12px 16px;
+      display: none;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+      box-shadow: 0 12px 32px rgba(0,0,0,0.25);
+      z-index: 30;
+    }
+    .action-bar.visible { display: flex; }
+    .action-bar input[type="text"] {
+      flex: 1;
+      min-width: 180px;
+      border-color: #30363d;
+      background: #0d1117;
+      color: #fff;
+    }
+    .album-toggle { display: flex; align-items: center; gap: 6px; font-size: 12.5px; color: #c9d1d9; }
+    .toast {
+      position: fixed;
+      top: 84px;
+      right: 24px;
+      background: #161b22;
+      color: #fff;
+      padding: 10px 16px;
+      border-radius: 10px;
+      font-size: 13px;
+      font-weight: 500;
+      box-shadow: 0 8px 24px rgba(0,0,0,0.2);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.2s;
+      z-index: 40;
+    }
+    .toast.show { opacity: 1; }
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(0,0,0,0.45);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 50;
+      padding: 20px;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      background: var(--surface);
+      border-radius: 16px;
+      width: min(640px, 100%);
+      max-height: 80vh;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .modal-header {
+      padding: 16px 20px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .modal-body { padding: 16px 20px; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; }
+
+    .login-overlay {
+      position: fixed;
+      inset: 0;
+      background: var(--bg);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 100;
+      padding: 20px;
+    }
+    .login-overlay.visible { display: flex; }
+    .login-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 28px;
+      width: min(380px, 100%);
+      box-shadow: 0 12px 32px rgba(0,0,0,0.08);
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .login-card h2 { margin: 0; font-size: 20px; }
+    .login-error { color: var(--danger); font-size: 13px; display: none; }
+  </style>
+</head>
+<body>
+  <div class="login-overlay" id="loginOverlay">
+    <form class="login-card" id="loginForm">
+      <h2>Sign In</h2>
+      <div class="subtitle">Enter your dashboard password to access the photo gallery and rewards controls.</div>
+      <input type="password" id="loginPasswordInput" placeholder="Dashboard password" autocomplete="current-password" required style="padding:10px 12px; border-radius:10px; border:1px solid var(--border); font-size:14px;" />
+      <div class="login-error" id="loginError">Incorrect password. Try again.</div>
+      <button type="submit" class="btn primary" id="loginSubmitBtn">Unlock Dashboard</button>
+    </form>
+  </div>
+  <header>
+    <div class="header-inner">
+      <div class="header-top">
+        <div>
+          <h1>Telegram Photo Picker & Rewards</h1>
+          <div class="subtitle">Daily photo selection, upload points, and random 3-choice reward redemptions</div>
+        </div>
+        <div class="stats">
+          <span class="pill today" id="todayPill">Sent today: 0</span>
+          <span class="pill" id="totalPill">Library: 0</span>
+          <span class="pill reward" id="pendingRedemptionsPill">Pending rewards: 0</span>
+          <button class="btn" id="historyBtn">Send History</button>
+          <button class="btn" id="logoutBtn" style="display:none;">Sign Out</button>
+          <label class="btn" style="cursor:pointer;">
+            + Local Upload
+            <input type="file" id="localFileInput" accept="image/*" multiple hidden />
+          </label>
+        </div>
+      </div>
+      <div class="tabs">
+        <button class="tab-btn active" data-tab="galleryView">Photo Gallery</button>
+        <button class="tab-btn" data-tab="rewardsView">Points & Rewards</button>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <div class="banner" id="configBanner"></div>
+
+    <!-- Gallery Tab -->
+    <section id="galleryView" class="view-panel active">
+      <div class="toolbar">
+        <div class="controls">
+          <label style="font-size:13px; color:var(--muted);">Sort:
+            <select id="sortSelect">
+              <option value="least_recent">Least recently selected (never-sent first)</option>
+              <option value="newest">Newest uploads first</option>
+              <option value="most_used">Most frequently selected</option>
+            </select>
+          </label>
+          <label style="font-size:13px; color:var(--muted);">Filter:
+            <select id="filterSelect">
+              <option value="all">All photos</option>
+              <option value="never_sent">Never selected</option>
+              <option value="sent_today">Selected today</option>
+            </select>
+          </label>
+        </div>
+        <button class="btn" id="refreshBtn">Refresh Gallery</button>
+      </div>
+      <div id="gallery" class="grid"></div>
+    </section>
+
+    <!-- Points & Rewards Tab -->
+    <section id="rewardsView" class="view-panel">
+      <div class="toolbar">
+        <div class="last-sent">Manage reward rarities, point values, user balances, and backups.</div>
+        <a class="btn" href="/api/backup/db" download>Download Database Backup (.db)</a>
+      </div>
+      <div class="panel-grid">
+        <div class="box">
+          <h2>Point Rules</h2>
+          <div class="form-row">
+            <div class="field">
+              <label for="clothingPtsInput">Clothing Upload (+pts)</label>
+              <input type="number" id="clothingPtsInput" min="0" value="5" />
+            </div>
+            <div class="field">
+              <label for="verifyPtsInput">Verification Upload (+pts)</label>
+              <input type="number" id="verifyPtsInput" min="0" value="10" />
+            </div>
+            <div class="field">
+              <label for="rerollCostInput">Re-roll Cost (pts)</label>
+              <input type="number" id="rerollCostInput" min="0" value="2" />
+            </div>
+            <div class="field">
+              <label for="costIncInput">Cost Increase per Pick (+pts)</label>
+              <input type="number" id="costIncInput" min="0" value="5" />
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="field">
+              <label for="weightBasicInput">Basic Weight</label>
+              <input type="number" id="weightBasicInput" min="1" value="65" />
+            </div>
+            <div class="field">
+              <label for="weightUncommonInput">Uncommon Weight</label>
+              <input type="number" id="weightUncommonInput" min="1" value="25" />
+            </div>
+            <div class="field">
+              <label for="weightRareInput">Rare Weight</label>
+              <input type="number" id="weightRareInput" min="1" value="10" />
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="field">
+              <label for="gambleCostInput">Gamble Cost (pts)</label>
+              <input type="number" id="gambleCostInput" min="0" value="5" />
+            </div>
+            <div class="field">
+              <label for="gambleBaseInput">Start Win %</label>
+              <input type="number" id="gambleBaseInput" min="1" max="100" value="70" />
+            </div>
+            <div class="field">
+              <label for="gambleDecayInput">Drop per Win (-%)</label>
+              <input type="number" id="gambleDecayInput" min="0" max="100" value="15" />
+            </div>
+            <div class="field">
+              <label for="gambleMinInput">Min Win %</label>
+              <input type="number" id="gambleMinInput" min="1" max="100" value="10" />
+            </div>
+          </div>
+          <button class="btn primary" id="saveSettingsBtn">Save Rules & Odds</button>
+        </div>
+
+        <div class="box">
+          <h2>Add a Reward</h2>
+          <div class="form-row">
+            <div class="field" style="flex:2;">
+              <label for="rewardTitleInput">Reward Name</label>
+              <input type="text" id="rewardTitleInput" placeholder="e.g., Pick Tonight's Dinner" />
+            </div>
+            <div class="field" style="max-width:130px;">
+              <label for="rewardCostInput">Starting Cost (pts)</label>
+              <input type="number" id="rewardCostInput" min="0" value="15" />
+            </div>
+            <div class="field" style="max-width:140px;">
+              <label for="rewardRarityInput">Rarity</label>
+              <select id="rewardRarityInput">
+                <option value="basic">Basic</option>
+                <option value="uncommon">Uncommon</option>
+                <option value="rare">Rare</option>
+              </select>
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="field">
+              <label for="rewardDescInput">Optional Description</label>
+              <input type="text" id="rewardDescInput" placeholder="Short details shown in Telegram" />
+            </div>
+            <button class="btn primary" id="addRewardBtn">Add Reward</button>
+          </div>
+          <div class="last-sent">Tip: You can also add rewards directly in Telegram with <code>/addreward 20 uncommon Coffee Treat</code>.</div>
+        </div>
+      </div>
+
+      <div class="panel-grid">
+        <div class="box">
+          <h2>Reward List</h2>
+          <div class="list-stack" id="rewardsList"></div>
+        </div>
+
+        <div class="box">
+          <h2>Users & Point Balances</h2>
+          <div class="list-stack" id="usersList"></div>
+        </div>
+      </div>
+
+      <div class="panel-grid">
+        <div class="box">
+          <h2>Selected Rewards (Redemptions)</h2>
+          <div class="list-stack" id="redemptionsList"></div>
+        </div>
+
+        <div class="box">
+          <h2>Recent Bot Picture Submissions</h2>
+          <div class="list-stack" id="submissionsList"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div class="action-bar" id="actionBar">
+    <strong id="selectedCount">0 selected</strong>
+    <input type="text" id="captionInput" placeholder="Optional caption for Telegram..." />
+    <label class="album-toggle" id="albumToggleWrap">
+      <input type="checkbox" id="albumCheckbox" checked />
+      Send as album
+    </label>
+    <button class="btn" id="clearBtn" style="background:#21262d; color:#fff; border-color:#30363d;">Clear</button>
+    <button class="btn primary" id="sendBtn">Send via Telegram</button>
+  </div>
+
+  <div class="modal-backdrop" id="historyModal">
+    <div class="modal">
+      <div class="modal-header">
+        <strong>Recent Send History</strong>
+        <button class="btn" id="closeHistoryBtn">Close</button>
+      </div>
+      <div class="modal-body" id="historyBody"></div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    const selectedIds = [];
+    let photos = [];
+
+    const els = {
+      gallery: document.getElementById("gallery"),
+      todayPill: document.getElementById("todayPill"),
+      totalPill: document.getElementById("totalPill"),
+      pendingRedemptionsPill: document.getElementById("pendingRedemptionsPill"),
+      configBanner: document.getElementById("configBanner"),
+      sortSelect: document.getElementById("sortSelect"),
+      filterSelect: document.getElementById("filterSelect"),
+      refreshBtn: document.getElementById("refreshBtn"),
+      actionBar: document.getElementById("actionBar"),
+      selectedCount: document.getElementById("selectedCount"),
+      captionInput: document.getElementById("captionInput"),
+      albumCheckbox: document.getElementById("albumCheckbox"),
+      albumToggleWrap: document.getElementById("albumToggleWrap"),
+      clearBtn: document.getElementById("clearBtn"),
+      sendBtn: document.getElementById("sendBtn"),
+      localFileInput: document.getElementById("localFileInput"),
+      historyBtn: document.getElementById("historyBtn"),
+      historyModal: document.getElementById("historyModal"),
+      historyBody: document.getElementById("historyBody"),
+      closeHistoryBtn: document.getElementById("closeHistoryBtn"),
+      toast: document.getElementById("toast"),
+      clothingPtsInput: document.getElementById("clothingPtsInput"),
+      verifyPtsInput: document.getElementById("verifyPtsInput"),
+      rerollCostInput: document.getElementById("rerollCostInput"),
+      costIncInput: document.getElementById("costIncInput"),
+      weightBasicInput: document.getElementById("weightBasicInput"),
+      weightUncommonInput: document.getElementById("weightUncommonInput"),
+      weightRareInput: document.getElementById("weightRareInput"),
+      gambleCostInput: document.getElementById("gambleCostInput"),
+      gambleBaseInput: document.getElementById("gambleBaseInput"),
+      gambleDecayInput: document.getElementById("gambleDecayInput"),
+      gambleMinInput: document.getElementById("gambleMinInput"),
+      rewardRarityInput: document.getElementById("rewardRarityInput"),
+      saveSettingsBtn: document.getElementById("saveSettingsBtn"),
+      rewardTitleInput: document.getElementById("rewardTitleInput"),
+      rewardCostInput: document.getElementById("rewardCostInput"),
+      rewardDescInput: document.getElementById("rewardDescInput"),
+      addRewardBtn: document.getElementById("addRewardBtn"),
+      rewardsList: document.getElementById("rewardsList"),
+      usersList: document.getElementById("usersList"),
+      redemptionsList: document.getElementById("redemptionsList"),
+      submissionsList: document.getElementById("submissionsList"),
+    };
+
+    function showToast(msg) {
+      els.toast.textContent = msg;
+      els.toast.classList.add("show");
+      setTimeout(() => els.toast.classList.remove("show"), 3200);
+    }
+
+    function escapeHtml(str) {
+      return String(str ?? "").replace(/[&<>"']/g, c => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+      }[c]));
+    }
+
+    function formatDateTime(iso) {
+      if (!iso) return "Never selected";
+      return new Date(iso).toLocaleString(undefined, {
+        month: "short", day: "numeric", year: "numeric",
+        hour: "numeric", minute: "2-digit"
+      });
+    }
+
+    // Tabs
+    document.querySelectorAll(".tab-btn").forEach(btn => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
+        document.querySelectorAll(".view-panel").forEach(p => p.classList.remove("active"));
+        btn.classList.add("active");
+        document.getElementById(btn.dataset.tab).classList.add("active");
+        if (btn.dataset.tab === "rewardsView") {
+          loadRewardsDashboard();
+        }
+      });
+    });
+
+    async function loadStatus() {
+      const res = await fetch("/api/status");
+      const data = await res.json();
+      els.todayPill.textContent = `Sent today: ${data.today_count}`;
+      els.totalPill.textContent = `Library: ${data.total_photos}`;
+      els.pendingRedemptionsPill.textContent = `Pending rewards: ${data.pending_redemptions}`;
+
+      const warnings = [];
+      if (!data.bot_configured) warnings.push("TELEGRAM_BOT_TOKEN is missing in .env");
+      if (!data.target_configured) warnings.push("TARGET_CHAT_ID is missing in .env");
+      if (!data.admin_configured) warnings.push("ADMIN_CHAT_ID is missing in .env (needed for verification photos & reward alerts)");
+      if (warnings.length) {
+        els.configBanner.style.display = "block";
+        els.configBanner.textContent = "Setup reminder: " + warnings.join(" • ");
+      } else {
+        els.configBanner.style.display = "none";
+      }
+    }
+
+    async function loadPhotos() {
+      const sort = els.sortSelect.value;
+      const filter = els.filterSelect.value;
+      const res = await fetch(`/api/photos?sort=${encodeURIComponent(sort)}&filter=${encodeURIComponent(filter)}`);
+      photos = await res.json();
+      renderGallery();
+    }
+
+    function updateActionBar() {
+      if (selectedIds.length === 0) {
+        els.actionBar.classList.remove("visible");
+        return;
+      }
+      els.actionBar.classList.add("visible");
+      els.selectedCount.textContent = `${selectedIds.length} ${selectedIds.length === 1 ? "picture" : "pictures"} selected`;
+      els.albumToggleWrap.style.display = selectedIds.length > 1 ? "flex" : "none";
+    }
+
+    function toggleSelect(id) {
+      const idx = selectedIds.indexOf(id);
+      if (idx >= 0) selectedIds.splice(idx, 1);
+      else selectedIds.push(id);
+      renderGallery();
+      updateActionBar();
+    }
+
+    async function deletePhoto(id, ev) {
+      ev.stopPropagation();
+      if (!confirm("Remove this photo from the gallery?")) return;
+      const res = await fetch(`/api/photos/${id}`, { method: "DELETE" });
+      if (res.ok) {
+        const idx = selectedIds.indexOf(id);
+        if (idx >= 0) selectedIds.splice(idx, 1);
+        updateActionBar();
+        await Promise.all([loadStatus(), loadPhotos()]);
+        showToast("Photo deleted");
+      }
+    }
+
+    function renderGallery() {
+      if (!photos.length) {
+        els.gallery.innerHTML = `
+          <div class="empty" style="grid-column: 1 / -1;">
+            <strong>No photos found.</strong><br/>
+            Ask users to run <code>/menu</code> in Telegram to upload clothing pictures, or click <em>+ Local Upload</em> above.
+          </div>
+        `;
+        return;
+      }
+      els.gallery.innerHTML = photos.map(p => {
+        const selIndex = selectedIds.indexOf(p.id);
+        const isSel = selIndex >= 0;
+        let tagHtml = `<span class="tag never">Never sent</span>`;
+        if (p.sent_today_count > 0) {
+          tagHtml = `<span class="tag today">Sent today (${p.sent_today_count}x)</span>`;
+        } else if (p.last_selected_at) {
+          tagHtml = `<span class="tag past">Sent ${p.times_selected}x</span>`;
+        }
+        return `
+          <div class="card ${isSel ? "selected" : ""}" data-id="${p.id}">
+            <div class="thumb-wrap">
+              <img src="${p.url}" alt="Uploaded photo" loading="lazy" />
+              <div class="select-badge">${isSel ? selIndex + 1 : ""}</div>
+              <button class="delete-btn" data-del="${p.id}" title="Delete photo">Delete</button>
+            </div>
+            <div class="meta">
+              <div class="meta-top">
+                <span class="uploader">${escapeHtml(p.uploaded_by)}</span>
+                ${tagHtml}
+              </div>
+              <div class="last-sent">Last selected: ${formatDateTime(p.last_selected_at)}</div>
+            </div>
+          </div>
+        `;
+      }).join("");
+
+      els.gallery.querySelectorAll(".card").forEach(card => {
+        card.addEventListener("click", () => toggleSelect(Number(card.dataset.id)));
+      });
+      els.gallery.querySelectorAll(".delete-btn").forEach(btn => {
+        btn.addEventListener("click", ev => deletePhoto(Number(btn.dataset.del), ev));
+      });
+    }
+
+    async function loadRewardsDashboard() {
+      const [settingsRes, rewardsRes, usersRes, redemptionsRes, subsRes] = await Promise.all([
+        fetch("/api/settings"),
+        fetch("/api/rewards"),
+        fetch("/api/users"),
+        fetch("/api/redemptions"),
+        fetch("/api/submissions"),
+      ]);
+      const settings = await settingsRes.json();
+      const rewards = await rewardsRes.json();
+      const users = await usersRes.json();
+      const redemptions = await redemptionsRes.json();
+      const submissions = await subsRes.json();
+
+      els.clothingPtsInput.value = settings.clothing_points;
+      els.verifyPtsInput.value = settings.verification_points;
+      els.rerollCostInput.value = settings.reroll_cost;
+      els.costIncInput.value = settings.reward_cost_increment ?? 5;
+      els.weightBasicInput.value = settings.weight_basic ?? 65;
+      els.weightUncommonInput.value = settings.weight_uncommon ?? 25;
+      els.weightRareInput.value = settings.weight_rare ?? 10;
+      els.gambleCostInput.value = settings.gamble_cost ?? 5;
+      els.gambleBaseInput.value = settings.gamble_base_chance ?? 70;
+      els.gambleDecayInput.value = settings.gamble_chance_decay ?? 15;
+      els.gambleMinInput.value = settings.gamble_min_chance ?? 10;
+
+      els.rewardsList.innerHTML = rewards.length ? rewards.map(r => `
+        <div class="list-item ${r.active ? "" : "inactive"}">
+          <div>
+            <span class="tag rarity-${escapeHtml(r.rarity || 'basic')}">${escapeHtml((r.rarity || 'basic').toUpperCase())}</span>
+            <strong>${escapeHtml(r.title)}</strong> <span class="tag never">${r.cost} pts</span>
+            <div class="last-sent">Started at ${r.base_cost ?? r.cost} pts • Selected ${r.times_redeemed ?? 0}x${r.description ? " • " + escapeHtml(r.description) : ""}</div>
+          </div>
+          <div class="item-actions">
+            <select style="padding:4px 8px; font-size:12px;" onchange="changeRewardRarity(${r.id}, this.value)">
+              <option value="basic" ${(r.rarity || 'basic') === 'basic' ? 'selected' : ''}>Basic</option>
+              <option value="uncommon" ${r.rarity === 'uncommon' ? 'selected' : ''}>Uncommon</option>
+              <option value="rare" ${r.rarity === 'rare' ? 'selected' : ''}>Rare</option>
+            </select>
+            <button class="btn sm" onclick="editRewardCost(${r.id}, ${r.cost})">Edit Cost</button>
+            ${(r.cost !== (r.base_cost ?? r.cost)) ? `<button class="btn sm" onclick="resetRewardCost(${r.id})">Reset</button>` : ""}
+            <button class="btn sm" onclick="toggleReward(${r.id})">${r.active ? "Pause" : "Enable"}</button>
+            <button class="btn sm danger" onclick="deleteReward(${r.id})">Delete</button>
+          </div>
+        </div>
+      `).join("") : `<div class="last-sent">No rewards yet. Add one above.</div>`;
+
+      els.usersList.innerHTML = users.length ? users.map(u => `
+        <div class="list-item">
+          <div>
+            <strong>${escapeHtml(u.display_name)}</strong>${u.username ? ` <span class="last-sent">@${escapeHtml(u.username)}</span>` : ""}
+            <div class="last-sent">Current 3 choices: ${u.current_choices.length ? escapeHtml(u.current_choices.join(", ")) : "Not rolled yet"}</div>
+          </div>
+          <div class="item-actions">
+            <span class="tag today">${u.points} pts</span>
+            <button class="btn sm" onclick="adjustPoints('${escapeHtml(u.telegram_user_id)}', 5)">+5</button>
+            <button class="btn sm" onclick="adjustPoints('${escapeHtml(u.telegram_user_id)}', -5)">-5</button>
+          </div>
+        </div>
+      `).join("") : `<div class="last-sent">No Telegram users yet. Have someone send /menu to your bot.</div>`;
+
+      els.redemptionsList.innerHTML = redemptions.length ? redemptions.map(r => `
+        <div class="list-item ${r.fulfilled ? "inactive" : ""}">
+          <div>
+            <strong>${escapeHtml(r.reward_title)}</strong> <span class="tag past">-${r.cost} pts</span>
+            <div class="last-sent">${escapeHtml(r.display_name)} • ${formatDateTime(r.redeemed_at)}</div>
+          </div>
+          <div class="item-actions">
+            <button class="btn sm" onclick="toggleRedemption(${r.id})">${r.fulfilled ? "Fulfilled" : "Mark Fulfilled"}</button>
+          </div>
+        </div>
+      `).join("") : `<div class="last-sent">No rewards redeemed yet.</div>`;
+
+      els.submissionsList.innerHTML = submissions.length ? submissions.map(s => `
+        <div class="list-item">
+          <div style="display:flex; gap:10px; align-items:center;">
+            <img src="${s.url}" alt="" />
+            <div>
+              <strong>${escapeHtml(s.display_name)}</strong>
+              <span class="tag ${s.submission_type === "verification" ? "verify" : "never"}">${escapeHtml(s.submission_type)}</span>
+              <div class="last-sent">+${s.points_awarded} pts • ${formatDateTime(s.created_at)}</div>
+            </div>
+          </div>
+        </div>
+      `).join("") : `<div class="last-sent">No bot picture uploads yet.</div>`;
+    }
+
+    window.changeRewardRarity = async (id, rarity) => {
+      await fetch(`/api/rewards/${id}/rarity`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ rarity }),
+      });
+      await loadRewardsDashboard();
+      showToast("Rarity updated");
+    };
+
+    window.editRewardCost = async (id, currentCost) => {
+      const val = prompt("Enter new point cost for this reward:", String(currentCost));
+      if (val === null) return;
+      const num = Number(val);
+      if (!Number.isInteger(num) || num < 0) return showToast("Please enter a whole number 0 or higher");
+      await fetch(`/api/rewards/${id}/cost`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ cost: num, reset_base: false }),
+      });
+      await loadRewardsDashboard();
+      showToast("Reward cost updated");
+    };
+
+    window.resetRewardCost = async (id) => {
+      await fetch(`/api/rewards/${id}/reset-cost`, { method: "POST" });
+      await loadRewardsDashboard();
+      showToast("Reward cost reset to starting value");
+    };
+
+    window.toggleReward = async (id) => {
+      await fetch(`/api/rewards/${id}/toggle`, { method: "PATCH" });
+      await loadRewardsDashboard();
+    };
+
+    window.deleteReward = async (id) => {
+      if (!confirm("Delete this reward?")) return;
+      await fetch(`/api/rewards/${id}`, { method: "DELETE" });
+      await loadRewardsDashboard();
+      showToast("Reward deleted");
+    };
+
+    window.adjustPoints = async (uid, delta) => {
+      await fetch(`/api/users/${encodeURIComponent(uid)}/points`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ delta, reason: `Admin manual adjustment (${delta > 0 ? "+" : ""}${delta})` }),
+      });
+      await loadRewardsDashboard();
+      showToast("Points updated");
+    };
+
+    window.toggleRedemption = async (id) => {
+      await fetch(`/api/redemptions/${id}/fulfill`, { method: "PATCH" });
+      await Promise.all([loadStatus(), loadRewardsDashboard()]);
+    };
+
+    els.saveSettingsBtn.addEventListener("click", async () => {
+      const res = await fetch("/api/settings", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          clothing_points: Number(els.clothingPtsInput.value),
+          verification_points: Number(els.verifyPtsInput.value),
+          reroll_cost: Number(els.rerollCostInput.value),
+          reward_cost_increment: Number(els.costIncInput.value),
+          weight_basic: Number(els.weightBasicInput.value),
+          weight_uncommon: Number(els.weightUncommonInput.value),
+          weight_rare: Number(els.weightRareInput.value),
+          gamble_cost: Number(els.gambleCostInput.value),
+          gamble_base_chance: Number(els.gambleBaseInput.value),
+          gamble_chance_decay: Number(els.gambleDecayInput.value),
+          gamble_min_chance: Number(els.gambleMinInput.value),
+        }),
+      });
+      if (res.ok) showToast("Point rules saved");
+      else showToast("Could not save settings");
+    });
+
+    els.addRewardBtn.addEventListener("click", async () => {
+      const title = els.rewardTitleInput.value.trim();
+      if (!title) return showToast("Enter a reward name first");
+      const res = await fetch("/api/rewards", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title,
+          description: els.rewardDescInput.value.trim(),
+          cost: Number(els.rewardCostInput.value),
+          rarity: els.rewardRarityInput.value,
+        }),
+      });
+      if (res.ok) {
+        els.rewardTitleInput.value = "";
+        els.rewardDescInput.value = "";
+        await loadRewardsDashboard();
+        showToast("Reward added");
+      }
+    });
+
+    els.sendBtn.addEventListener("click", async () => {
+      if (!selectedIds.length) return;
+      els.sendBtn.disabled = true;
+      els.sendBtn.textContent = "Sending...";
+      try {
+        const res = await fetch("/api/send", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            photo_ids: selectedIds,
+            caption: els.captionInput.value.trim(),
+            send_as_album: els.albumCheckbox.checked
+          })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "Failed to send");
+        selectedIds.length = 0;
+        els.captionInput.value = "";
+        updateActionBar();
+        await Promise.all([loadStatus(), loadPhotos()]);
+        showToast(`Sent ${data.sent_count} ${data.sent_count === 1 ? "picture" : "pictures"} via Telegram!`);
+      } catch (err) {
+        showToast(err.message);
+      } finally {
+        els.sendBtn.disabled = false;
+        els.sendBtn.textContent = "Send via Telegram";
+      }
+    });
+
+    els.clearBtn.addEventListener("click", () => {
+      selectedIds.length = 0;
+      renderGallery();
+      updateActionBar();
+    });
+
+    els.localFileInput.addEventListener("change", async (ev) => {
+      const files = Array.from(ev.target.files || []);
+      if (!files.length) return;
+      for (const f of files) {
+        const fd = new FormData();
+        fd.append("file", f);
+        await fetch("/api/photos/upload", { method: "POST", body: fd });
+      }
+      ev.target.value = "";
+      await Promise.all([loadStatus(), loadPhotos()]);
+      showToast(`Uploaded ${files.length} ${files.length === 1 ? "photo" : "photos"}`);
+    });
+
+    els.historyBtn.addEventListener("click", async () => {
+      els.historyModal.classList.add("open");
+      const res = await fetch("/api/history");
+      const rows = await res.json();
+      if (!rows.length) {
+        els.historyBody.innerHTML = `<div style="color:var(--muted); text-align:center; padding:24px;">No photos sent yet.</div>`;
+        return;
+      }
+      els.historyBody.innerHTML = rows.map(r => `
+        <div class="list-item">
+          <div style="display:flex; gap:10px; align-items:center;">
+            <img src="${r.url}" alt="" />
+            <div>
+              <div><strong>${r.selected_date}</strong> • ${formatDateTime(r.selected_at)}</div>
+              <div class="last-sent">Uploaded by ${escapeHtml(r.uploaded_by)}${r.caption_sent ? " • Caption: " + escapeHtml(r.caption_sent) : ""}</div>
+            </div>
+          </div>
+        </div>
+      `).join("");
+    });
+
+    els.closeHistoryBtn.addEventListener("click", () => els.historyModal.classList.remove("open"));
+    els.historyModal.addEventListener("click", (e) => {
+      if (e.target === els.historyModal) els.historyModal.classList.remove("open");
+    });
+
+    els.sortSelect.addEventListener("change", loadPhotos);
+    els.filterSelect.addEventListener("change", loadPhotos);
+    els.refreshBtn.addEventListener("click", () => Promise.all([loadStatus(), loadPhotos()]));
+
+    const loginOverlay = document.getElementById("loginOverlay");
+    const loginForm = document.getElementById("loginForm");
+    const loginPasswordInput = document.getElementById("loginPasswordInput");
+    const loginError = document.getElementById("loginError");
+    const logoutBtn = document.getElementById("logoutBtn");
+    let appUnlocked = false;
+
+    async function initApp() {
+      const authRes = await fetch("/api/auth/status");
+      const auth = await authRes.json();
+      if (auth.password_enabled && !auth.authenticated) {
+        appUnlocked = false;
+        loginOverlay.classList.add("visible");
+        logoutBtn.style.display = "none";
+        loginPasswordInput.focus();
+        return;
+      }
+      appUnlocked = true;
+      loginOverlay.classList.remove("visible");
+      logoutBtn.style.display = auth.password_enabled ? "inline-block" : "none";
+      await Promise.all([loadStatus(), loadPhotos()]);
+    }
+
+    loginForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      loginError.style.display = "none";
+      const res = await fetch("/api/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ password: loginPasswordInput.value }),
+      });
+      if (!res.ok) {
+        loginError.style.display = "block";
+        loginPasswordInput.select();
+        return;
+      }
+      loginPasswordInput.value = "";
+      await initApp();
+    });
+
+    logoutBtn.addEventListener("click", async () => {
+      await fetch("/api/auth/logout", { method: "POST" });
+      await initApp();
+    });
+
+    initApp();
+    setInterval(() => {
+      if (appUnlocked && selectedIds.length === 0) {
+        loadStatus();
+        loadPhotos();
+      }
+    }, 15000);
+  </script>
+</body>
+</html>
