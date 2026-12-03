@@ -357,6 +357,43 @@
     }
     .login-card h2 { margin: 0; font-size: 20px; }
     .login-error { color: var(--danger); font-size: 13px; display: none; }
+
+    .user-picker-bar {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px 16px;
+      margin-bottom: 16px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .user-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+    .user-pill {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      padding: 7px 14px;
+      border-radius: 999px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s, border-color 0.15s, color 0.15s;
+    }
+    .user-pill:hover { border-color: var(--accent); }
+    .user-pill.active {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
   </style>
 </head>
 <body>
@@ -400,6 +437,13 @@
 
     <!-- Gallery Tab -->
     <section id="galleryView" class="view-panel active">
+      <div class="user-picker-bar">
+        <div>
+          <strong style="font-size:14px;">Select User</strong>
+          <div class="last-sent" id="activeUserSubtitle">Pick a user to view their uploaded photos and send only to them</div>
+        </div>
+        <div class="user-pills" id="userPills"></div>
+      </div>
       <div class="toolbar">
         <div class="controls">
           <label style="font-size:13px; color:var(--muted);">Sort:
@@ -517,7 +561,14 @@
 
       <div class="panel-grid">
         <div class="box">
-          <h2>Reward List</h2>
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; margin-bottom:12px;">
+            <h2 style="margin:0;">Reward List</h2>
+            <label style="font-size:12.5px; color:var(--muted);">Pricing for:
+              <select id="rewardPriceUserSelect">
+                <option value="">Default (All New Users)</option>
+              </select>
+            </label>
+          </div>
           <div class="list-stack" id="rewardsList"></div>
         </div>
 
@@ -536,6 +587,21 @@
         <div class="box">
           <h2>Recent Bot Picture Submissions</h2>
           <div class="list-stack" id="submissionsList"></div>
+        </div>
+      </div>
+      <div class="panel-grid">
+        <div class="box">
+          <h2>Verification Praise Phrases</h2>
+          <div class="last-sent" style="margin-bottom:10px;">When a user submits a verification picture, the bot picks one random phrase from this list to include in its reply. Enter one phrase per line to add multiple at once.</div>
+          <div class="form-row">
+            <div class="field">
+              <textarea id="praiseInput" rows="3" placeholder="Type one praise phrase per line..." style="width:100%; padding:8px 12px; border-radius:10px; border:1px solid var(--border); font-family:inherit; font-size:13px; resize:vertical;"></textarea>
+            </div>
+          </div>
+          <div style="margin-bottom:14px;">
+            <button class="btn primary" id="addPraiseBtn">Add Phrases</button>
+          </div>
+          <div class="list-stack" id="praiseList"></div>
         </div>
       </div>
     </section>
@@ -567,9 +633,13 @@
   <script>
     const selectedIds = [];
     let photos = [];
+    let galleryUsers = [];
+    let activeUserId = null;
 
     const els = {
       gallery: document.getElementById("gallery"),
+      userPills: document.getElementById("userPills"),
+      activeUserSubtitle: document.getElementById("activeUserSubtitle"),
       todayPill: document.getElementById("todayPill"),
       totalPill: document.getElementById("totalPill"),
       pendingRedemptionsPill: document.getElementById("pendingRedemptionsPill"),
@@ -608,9 +678,13 @@
       rewardDescInput: document.getElementById("rewardDescInput"),
       addRewardBtn: document.getElementById("addRewardBtn"),
       rewardsList: document.getElementById("rewardsList"),
+      rewardPriceUserSelect: document.getElementById("rewardPriceUserSelect"),
       usersList: document.getElementById("usersList"),
       redemptionsList: document.getElementById("redemptionsList"),
       submissionsList: document.getElementById("submissionsList"),
+      praiseInput: document.getElementById("praiseInput"),
+      addPraiseBtn: document.getElementById("addPraiseBtn"),
+      praiseList: document.getElementById("praiseList"),
     };
 
     function showToast(msg) {
@@ -655,7 +729,6 @@
 
       const warnings = [];
       if (!data.bot_configured) warnings.push("TELEGRAM_BOT_TOKEN is missing in .env");
-      if (!data.target_configured) warnings.push("TARGET_CHAT_ID is missing in .env");
       if (!data.admin_configured) warnings.push("ADMIN_CHAT_ID is missing in .env (needed for verification photos & reward alerts)");
       if (warnings.length) {
         els.configBanner.style.display = "block";
@@ -665,12 +738,55 @@
       }
     }
 
+    async function loadGalleryUsers() {
+      const res = await fetch("/api/users");
+      galleryUsers = await res.json();
+      if (galleryUsers.length && (!activeUserId || !galleryUsers.some(u => u.telegram_user_id === activeUserId))) {
+        activeUserId = galleryUsers[0].telegram_user_id;
+      }
+      renderUserPills();
+    }
+
+    function getActiveUser() {
+      return galleryUsers.find(u => u.telegram_user_id === activeUserId) || null;
+    }
+
+    function renderUserPills() {
+      if (!galleryUsers.length) {
+        els.userPills.innerHTML = `<span class="last-sent">No users yet — have users send /menu or a photo to your bot.</span>`;
+        els.activeUserSubtitle.textContent = "Waiting for users to message your Telegram bot";
+        return;
+      }
+      const active = getActiveUser();
+      if (active) {
+        const handle = active.username ? ` (@${active.username})` : "";
+        els.activeUserSubtitle.textContent = `Showing ${active.display_name}${handle}'s uploaded photos • Sent today: ${active.sent_today_count}`;
+      }
+      els.userPills.innerHTML = galleryUsers.map(u => {
+        const isAct = u.telegram_user_id === activeUserId;
+        return `<button class="user-pill ${isAct ? "active" : ""}" data-uid="${escapeHtml(u.telegram_user_id)}">${escapeHtml(u.display_name)} (${u.photo_count})</button>`;
+      }).join("");
+      els.userPills.querySelectorAll(".user-pill").forEach(btn => {
+        btn.addEventListener("click", async () => {
+          if (btn.dataset.uid === activeUserId) return;
+          activeUserId = btn.dataset.uid;
+          selectedIds.length = 0;
+          updateActionBar();
+          renderUserPills();
+          await loadPhotos();
+        });
+      });
+    }
+
     async function loadPhotos() {
       const sort = els.sortSelect.value;
       const filter = els.filterSelect.value;
-      const res = await fetch(`/api/photos?sort=${encodeURIComponent(sort)}&filter=${encodeURIComponent(filter)}`);
+      const params = new URLSearchParams({ sort, filter });
+      if (activeUserId) params.set("user_id", activeUserId);
+      const res = await fetch(`/api/photos?${params.toString()}`);
       photos = await res.json();
       renderGallery();
+      updateActionBar();
     }
 
     function updateActionBar() {
@@ -679,7 +795,9 @@
         return;
       }
       els.actionBar.classList.add("visible");
+      const activeUser = getActiveUser();
       els.selectedCount.textContent = `${selectedIds.length} ${selectedIds.length === 1 ? "picture" : "pictures"} selected`;
+      els.sendBtn.textContent = activeUser ? `Send to ${activeUser.display_name}` : "Send via Telegram";
       els.albumToggleWrap.style.display = selectedIds.length > 1 ? "flex" : "none";
     }
 
@@ -699,7 +817,8 @@
         const idx = selectedIds.indexOf(id);
         if (idx >= 0) selectedIds.splice(idx, 1);
         updateActionBar();
-        await Promise.all([loadStatus(), loadPhotos()]);
+        await loadGalleryUsers();
+      await Promise.all([loadStatus(), loadPhotos()]);
         showToast("Photo deleted");
       }
     }
@@ -750,18 +869,33 @@
     }
 
     async function loadRewardsDashboard() {
-      const [settingsRes, rewardsRes, usersRes, redemptionsRes, subsRes] = await Promise.all([
+      const priceUserId = els.rewardPriceUserSelect.value || "";
+      const rewardsUrl = priceUserId
+        ? `/api/rewards?user_id=${encodeURIComponent(priceUserId)}`
+        : "/api/rewards";
+      const [settingsRes, rewardsRes, usersRes, redemptionsRes, subsRes, praiseRes] = await Promise.all([
         fetch("/api/settings"),
-        fetch("/api/rewards"),
+        fetch(rewardsUrl),
         fetch("/api/users"),
         fetch("/api/redemptions"),
         fetch("/api/submissions"),
+        fetch("/api/praise"),
       ]);
       const settings = await settingsRes.json();
       const rewards = await rewardsRes.json();
       const users = await usersRes.json();
       const redemptions = await redemptionsRes.json();
       const submissions = await subsRes.json();
+      const praises = await praiseRes.json();
+
+      // Keep pricing user dropdown synced with users list
+      const prevSelected = els.rewardPriceUserSelect.value;
+      els.rewardPriceUserSelect.innerHTML =
+        `<option value="">Default (All New Users)</option>` +
+        users.map(u => `<option value="${escapeHtml(u.telegram_user_id)}">${escapeHtml(u.display_name)}</option>`).join("");
+      if (users.some(u => u.telegram_user_id === prevSelected)) {
+        els.rewardPriceUserSelect.value = prevSelected;
+      }
 
       els.clothingPtsInput.value = settings.clothing_points;
       els.verifyPtsInput.value = settings.verification_points;
@@ -788,7 +922,8 @@
               <option value="uncommon" ${r.rarity === 'uncommon' ? 'selected' : ''}>Uncommon</option>
               <option value="rare" ${r.rarity === 'rare' ? 'selected' : ''}>Rare</option>
             </select>
-            <button class="btn sm" onclick="editRewardCost(${r.id}, ${r.cost})">Edit Cost</button>
+            <button class="btn sm" onclick="editRewardDetails(${r.id}, decodeURIComponent('${encodeURIComponent(r.title)}'), decodeURIComponent('${encodeURIComponent(r.description || "")}'))">Edit</button>
+            <button class="btn sm" onclick="editRewardCost(${r.id}, ${r.cost})">Edit Price</button>
             ${(r.cost !== (r.base_cost ?? r.cost)) ? `<button class="btn sm" onclick="resetRewardCost(${r.id})">Reset</button>` : ""}
             <button class="btn sm" onclick="toggleReward(${r.id})">${r.active ? "Pause" : "Enable"}</button>
             <button class="btn sm danger" onclick="deleteReward(${r.id})">Delete</button>
@@ -804,8 +939,8 @@
           </div>
           <div class="item-actions">
             <span class="tag today">${u.points} pts</span>
-            <button class="btn sm" onclick="adjustPoints('${escapeHtml(u.telegram_user_id)}', 5)">+5</button>
-            <button class="btn sm" onclick="adjustPoints('${escapeHtml(u.telegram_user_id)}', -5)">-5</button>
+            <button class="btn sm" onclick="adjustPoints('${escapeHtml(u.telegram_user_id)}', 1)">+1</button>
+            <button class="btn sm" onclick="adjustPoints('${escapeHtml(u.telegram_user_id)}', -1)">-1</button>
           </div>
         </div>
       `).join("") : `<div class="last-sent">No Telegram users yet. Have someone send /menu to your bot.</div>`;
@@ -821,6 +956,15 @@
           </div>
         </div>
       `).join("") : `<div class="last-sent">No rewards redeemed yet.</div>`;
+
+      els.praiseList.innerHTML = praises.length ? praises.map(p => `
+        <div class="list-item">
+          <div>${escapeHtml(p.phrase)}</div>
+          <div class="item-actions">
+            <button class="btn sm danger" onclick="deletePraise(${p.id})">Delete</button>
+          </div>
+        </div>
+      `).join("") : `<div class="last-sent">No praise phrases yet. Add one or more above!</div>`;
 
       els.submissionsList.innerHTML = submissions.length ? submissions.map(s => `
         <div class="list-item">
@@ -846,24 +990,49 @@
       showToast("Rarity updated");
     };
 
+    window.editRewardDetails = async (id, currentTitle, currentDesc) => {
+      const newTitle = prompt("Reward name:", currentTitle);
+      if (newTitle === null || !newTitle.trim()) return;
+      const newDesc = prompt("Optional description:", currentDesc || "");
+      if (newDesc === null) return;
+      await fetch(`/api/rewards/${id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: newTitle.trim(), description: newDesc.trim() }),
+      });
+      await loadRewardsDashboard();
+      showToast("Reward updated");
+    };
+
     window.editRewardCost = async (id, currentCost) => {
-      const val = prompt("Enter new point cost for this reward:", String(currentCost));
+      const uid = els.rewardPriceUserSelect.value;
+      const who = uid
+        ? els.rewardPriceUserSelect.options[els.rewardPriceUserSelect.selectedIndex].text
+        : "default (all new users)";
+      const val = prompt(`Enter new point price for ${who}:`, String(currentCost));
       if (val === null) return;
       const num = Number(val);
       if (!Number.isInteger(num) || num < 0) return showToast("Please enter a whole number 0 or higher");
-      await fetch(`/api/rewards/${id}/cost`, {
+      const url = uid
+        ? `/api/users/${encodeURIComponent(uid)}/rewards/${id}/cost`
+        : `/api/rewards/${id}/cost`;
+      await fetch(url, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ cost: num, reset_base: false }),
       });
       await loadRewardsDashboard();
-      showToast("Reward cost updated");
+      showToast(`Updated price for ${who}`);
     };
 
     window.resetRewardCost = async (id) => {
-      await fetch(`/api/rewards/${id}/reset-cost`, { method: "POST" });
+      const uid = els.rewardPriceUserSelect.value;
+      const url = uid
+        ? `/api/users/${encodeURIComponent(uid)}/rewards/${id}/reset-cost`
+        : `/api/rewards/${id}/reset-cost`;
+      await fetch(url, { method: "POST" });
       await loadRewardsDashboard();
-      showToast("Reward cost reset to starting value");
+      showToast("Reward price reset to starting value");
     };
 
     window.toggleReward = async (id) => {
@@ -886,6 +1055,12 @@
       });
       await loadRewardsDashboard();
       showToast("Points updated");
+    };
+
+    window.deletePraise = async (id) => {
+      await fetch(`/api/praise/${id}`, { method: "DELETE" });
+      await loadRewardsDashboard();
+      showToast("Phrase deleted");
     };
 
     window.toggleRedemption = async (id) => {
@@ -913,6 +1088,21 @@
       });
       if (res.ok) showToast("Point rules saved");
       else showToast("Could not save settings");
+    });
+
+    els.addPraiseBtn.addEventListener("click", async () => {
+      const phrases = els.praiseInput.value.trim();
+      if (!phrases) return showToast("Enter at least one phrase first");
+      const res = await fetch("/api/praise", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ phrases }),
+      });
+      if (res.ok) {
+        els.praiseInput.value = "";
+        await loadRewardsDashboard();
+        showToast("Praise phrases added");
+      }
     });
 
     els.addRewardBtn.addEventListener("click", async () => {
@@ -946,6 +1136,7 @@
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             photo_ids: selectedIds,
+            recipient_user_id: activeUserId,
             caption: els.captionInput.value.trim(),
             send_as_album: els.albumCheckbox.checked
           })
@@ -955,8 +1146,8 @@
         selectedIds.length = 0;
         els.captionInput.value = "";
         updateActionBar();
-        await Promise.all([loadStatus(), loadPhotos()]);
-        showToast(`Sent ${data.sent_count} ${data.sent_count === 1 ? "picture" : "pictures"} via Telegram!`);
+        await Promise.all([loadStatus(), loadGalleryUsers(), loadPhotos()]);
+        showToast(`Sent ${data.sent_count} ${data.sent_count === 1 ? "picture" : "pictures"} to ${data.recipient}!`);
       } catch (err) {
         showToast(err.message);
       } finally {
@@ -977,10 +1168,11 @@
       for (const f of files) {
         const fd = new FormData();
         fd.append("file", f);
+        if (activeUserId) fd.append("user_id", activeUserId);
         await fetch("/api/photos/upload", { method: "POST", body: fd });
       }
       ev.target.value = "";
-      await Promise.all([loadStatus(), loadPhotos()]);
+      await Promise.all([loadStatus(), loadGalleryUsers(), loadPhotos()]);
       showToast(`Uploaded ${files.length} ${files.length === 1 ? "photo" : "photos"}`);
     });
 
@@ -998,7 +1190,7 @@
             <img src="${r.url}" alt="" />
             <div>
               <div><strong>${r.selected_date}</strong> • ${formatDateTime(r.selected_at)}</div>
-              <div class="last-sent">Uploaded by ${escapeHtml(r.uploaded_by)}${r.caption_sent ? " • Caption: " + escapeHtml(r.caption_sent) : ""}</div>
+              <div class="last-sent">Sent to <strong>${escapeHtml(r.recipient_name || r.uploaded_by)}</strong>${r.caption_sent ? " • Caption: " + escapeHtml(r.caption_sent) : ""}</div>
             </div>
           </div>
         </div>
@@ -1010,9 +1202,10 @@
       if (e.target === els.historyModal) els.historyModal.classList.remove("open");
     });
 
+    els.rewardPriceUserSelect.addEventListener("change", loadRewardsDashboard);
     els.sortSelect.addEventListener("change", loadPhotos);
     els.filterSelect.addEventListener("change", loadPhotos);
-    els.refreshBtn.addEventListener("click", () => Promise.all([loadStatus(), loadPhotos()]));
+    els.refreshBtn.addEventListener("click", async () => { await loadGalleryUsers(); await Promise.all([loadStatus(), loadPhotos()]); });
 
     const loginOverlay = document.getElementById("loginOverlay");
     const loginForm = document.getElementById("loginForm");
@@ -1034,6 +1227,7 @@
       appUnlocked = true;
       loginOverlay.classList.remove("visible");
       logoutBtn.style.display = auth.password_enabled ? "inline-block" : "none";
+      await loadGalleryUsers();
       await Promise.all([loadStatus(), loadPhotos()]);
     }
 
@@ -1063,7 +1257,7 @@
     setInterval(() => {
       if (appUnlocked && selectedIds.length === 0) {
         loadStatus();
-        loadPhotos();
+        loadGalleryUsers().then(loadPhotos);
       }
     }, 15000);
   </script>
