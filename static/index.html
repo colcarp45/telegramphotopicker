@@ -966,18 +966,35 @@
         </div>
       `).join("") : `<div class="last-sent">No praise phrases yet. Add one or more above!</div>`;
 
-      els.submissionsList.innerHTML = submissions.length ? submissions.map(s => `
-        <div class="list-item">
+      els.submissionsList.innerHTML = submissions.length ? submissions.map(s => {
+        const isPending = s.status === "pending";
+        const isRejected = s.status === "rejected";
+        const statusTag = isPending
+          ? `<span class="tag rarity-rare">Pending (+${s.pending_points} pts)</span>`
+          : isRejected
+            ? `<span class="tag past">Rejected</span>`
+            : `<span class="tag today">Approved (+${s.points_awarded} pts)</span>`;
+        const actionsHtml = isPending ? `
+          <div class="item-actions">
+            <button class="btn sm primary" onclick="reviewSubmission(${s.id}, true)">Approve</button>
+            <button class="btn sm danger" onclick="reviewSubmission(${s.id}, false)">Reject</button>
+          </div>
+        ` : "";
+        return `
+        <div class="list-item ${isRejected ? "inactive" : ""}">
           <div style="display:flex; gap:10px; align-items:center;">
             <img src="${s.url}" alt="" />
             <div>
               <strong>${escapeHtml(s.display_name)}</strong>
               <span class="tag ${s.submission_type === "verification" ? "verify" : "never"}">${escapeHtml(s.submission_type)}</span>
-              <div class="last-sent">+${s.points_awarded} pts • ${formatDateTime(s.created_at)}</div>
+              ${statusTag}
+              <div class="last-sent">${formatDateTime(s.created_at)}${s.caption ? " • " + escapeHtml(s.caption) : ""}</div>
             </div>
           </div>
+          ${actionsHtml}
         </div>
-      `).join("") : `<div class="last-sent">No bot picture uploads yet.</div>`;
+      `;
+      }).join("") : `<div class="last-sent">No bot picture uploads yet.</div>`;
     }
 
     window.changeRewardRarity = async (id, rarity) => {
@@ -1055,6 +1072,15 @@
       });
       await loadRewardsDashboard();
       showToast("Points updated");
+    };
+
+    window.reviewSubmission = async (id, approve) => {
+      const action = approve ? "approve" : "reject";
+      const res = await fetch(`/api/submissions/${id}/${action}`, { method: "POST" });
+      if (res.ok) {
+        await loadRewardsDashboard();
+        showToast(approve ? "Photo approved & points awarded!" : "Photo rejected");
+      }
     };
 
     window.deletePraise = async (id) => {
