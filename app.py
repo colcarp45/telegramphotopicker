@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Literal, Optional
 
 import httpx
-from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -105,6 +105,7 @@ def init_db() -> None:
                 telegram_file_unique_id TEXT UNIQUE,
                 local_filename TEXT NOT NULL,
                 uploaded_by TEXT NOT NULL DEFAULT 'Local upload',
+                uploader_user_id TEXT DEFAULT '',
                 uploader_username TEXT DEFAULT '',
                 caption TEXT DEFAULT '',
                 uploaded_at TEXT NOT NULL,
@@ -179,6 +180,22 @@ def init_db() -> None:
                 created_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS user_reward_prices (
+                telegram_user_id TEXT NOT NULL,
+                reward_id INTEGER NOT NULL,
+                cost INTEGER NOT NULL,
+                base_cost INTEGER NOT NULL,
+                times_redeemed INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (telegram_user_id, reward_id),
+                FOREIGN KEY (reward_id) REFERENCES rewards(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS praise_phrases (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                phrase TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -194,6 +211,10 @@ def init_db() -> None:
             conn.execute("ALTER TABLE rewards ADD COLUMN times_redeemed INTEGER NOT NULL DEFAULT 0")
         if "rarity" not in reward_cols:
             conn.execute("ALTER TABLE rewards ADD COLUMN rarity TEXT NOT NULL DEFAULT 'basic'")
+
+        photo_cols = {r[1] for r in conn.execute("PRAGMA table_info(photos)").fetchall()}
+        if "uploader_user_id" not in photo_cols:
+            conn.execute("ALTER TABLE photos ADD COLUMN uploader_user_id TEXT DEFAULT ''")
 
         user_cols = {r[1] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
         if "gamble_success_streak" not in user_cols:
@@ -309,6 +330,23 @@ def get_gamble_success_chance(settings: dict[str, int], streak: int) -> int:
     decay = settings.get("gamble_chance_decay", 15)
     floor = settings.get("gamble_min_chance", 10)
     return max(floor, min(100, base - (streak * decay)))
+
+
+
+
+def get_user_reward_pricing(
+    conn: sqlite3.Connection, telegram_user_id: str, reward_row: sqlite3.Row
+) -> tuple[int, int, int]:
+    """Return (current_cost, base_cost, times_redeemed) for a specific user & reward."""
+    override = conn.execute(
+        "SELECT cost, base_cost, times_redeemed FROM user_reward_prices WHERE telegram_user_id = ? AND reward_id = ?",
+        (str(telegram_user_id), int(reward_row["id"])),
+    ).fetchone()
+    if override:
+        return int(override["cost"]), int(override["base_cost"]), int(override["times_redeemed"])
+    default_cost = int(reward_row["cost"])
+    default_base = int(reward_row["base_cost"]) if "base_cost" in reward_row.keys() else default_cost
+    return default_cost, default_base, 0
 
 
 def find_upgrade_candidate(
@@ -518,6 +556,7 @@ def build_rewards_message(
     settings: dict[str, int],
     gamble_streak: int = 0,
     can_upgrade: bool = True,
+    user_costs: Optional[dict[int, int]] = None,
 ) -> tuple[str, dict[str, Any]]:
     if not choices:
         return (
@@ -538,12 +577,13 @@ def build_rewards_message(
     keyboard = []
     for idx, r in enumerate(choices, start=1):
         r_label = RARITY_LABELS.get(normalize_rarity(r["rarity"]), "Basic")
+        r_cost = user_costs[int(r["id"])] if (user_costs and int(r["id"]) in user_costs) else int(r["cost"])
         desc = f" — {r['description']}" if r["description"] else ""
-        lines.append(f"{idx}. [{r_label}] {r['title']} ({r['cost']} pts){desc}")
+        lines.append(f"{idx}. [{r_label}] {r['title']} ({r_cost} pts){desc}")
         keyboard.append(
             [
                 {
-                    "text": f"[{r_label}] {r['title']} ({r['cost']} pts)",
+                    "text": f"[{r_label}] {r['title']} ({r_cost} pts)",
                     "callback_data": f"redeem:{r['id']}",
                 }
             ]
@@ -664,9 +704,10 @@ async def handle_callback_query(
                 "SELECT points, gamble_success_streak FROM users WHERE telegram_user_id = ?", (user_id,)
             ).fetchone()
             can_up = find_upgrade_candidate(conn, [int(r["id"]) for r in choices]) is not None
+            u_costs = {int(r["id"]): get_user_reward_pricing(conn, user_id, r)[0] for r in choices}
         await client.answer_callback_query(cb_id)
         text, markup = build_rewards_message(
-            int(fresh_user["points"]), choices, settings, int(fresh_user["gamble_success_streak"]), can_up
+            int(fresh_user["points"]), choices, settings, int(fresh_user["gamble_success_streak"]), can_up, u_costs
         )
         await client.send_text(chat_id, text, reply_markup=markup)
         return
@@ -689,9 +730,10 @@ async def handle_callback_query(
                 cur_pts = adjust_user_points(conn, user_id, -reroll_cost, "Re-rolled reward choices")
             choices = roll_reward_choices(conn, user_id, force_reroll=True)
             can_up = find_upgrade_candidate(conn, [int(r["id"]) for r in choices]) is not None
+            u_costs = {int(r["id"]): get_user_reward_pricing(conn, user_id, r)[0] for r in choices}
 
         await client.answer_callback_query(cb_id, text="Rolled 3 new reward choices!")
-        text, markup = build_rewards_message(cur_pts, choices, settings, 0, can_up)
+        text, markup = build_rewards_message(cur_pts, choices, settings, 0, can_up, u_costs)
         await client.send_text(chat_id, text, reply_markup=markup)
         return
 
@@ -757,11 +799,12 @@ async def handle_callback_query(
                     f"Upgrade FAILED! (Needed under {win_chance}%, rolled {int(roll_val) + 1}%)\n"
                     f"You spent {gamble_cost} pts and your 3 choices stayed the same.\n\n"
                 )
+            u_costs = {int(r["id"]): get_user_reward_pricing(conn, user_id, r)[0] for r in updated_choices}
 
         await client.answer_callback_query(
             cb_id, text="Upgrade succeeded!" if succeeded else "Upgrade failed!"
         )
-        body, markup = build_rewards_message(cur_pts, updated_choices, settings, streak, can_up)
+        body, markup = build_rewards_message(cur_pts, updated_choices, settings, streak, can_up, u_costs)
         await client.send_text(chat_id, header + body, reply_markup=markup)
         return
 
@@ -833,7 +876,7 @@ async def handle_callback_query(
                 return
 
             cur_pts = int(fresh_user["points"])
-            cost = int(reward["cost"])
+            cost, user_base_cost, user_times = get_user_reward_pricing(conn, user_id, reward)
             if cur_pts < cost:
                 await client.answer_callback_query(
                     cb_id,
@@ -849,8 +892,18 @@ async def handle_callback_query(
             cost_inc = settings["reward_cost_increment"]
             next_cost = cost + cost_inc
             conn.execute(
-                "UPDATE rewards SET cost = ?, times_redeemed = times_redeemed + 1 WHERE id = ?",
-                (next_cost, reward_id),
+                """
+                INSERT INTO user_reward_prices (telegram_user_id, reward_id, cost, base_cost, times_redeemed)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(telegram_user_id, reward_id) DO UPDATE SET
+                    cost = excluded.cost,
+                    times_redeemed = user_reward_prices.times_redeemed + 1
+                """,
+                (user_id, reward_id, next_cost, user_base_cost, user_times + 1),
+            )
+            conn.execute(
+                "UPDATE rewards SET times_redeemed = times_redeemed + 1 WHERE id = ?",
+                (reward_id,),
             )
             conn.execute(
                 """
@@ -943,8 +996,9 @@ async def handle_telegram_update(update: dict[str, Any], client: TelegramClient)
                     "SELECT points, gamble_success_streak FROM users WHERE telegram_user_id = ?", (user_id,)
                 ).fetchone()
                 can_up = find_upgrade_candidate(conn, [int(r["id"]) for r in choices]) is not None
+                u_costs = {int(r["id"]): get_user_reward_pricing(conn, user_id, r)[0] for r in choices}
             msg, markup = build_rewards_message(
-                int(fresh_user["points"]), choices, settings, int(fresh_user["gamble_success_streak"]), can_up
+                int(fresh_user["points"]), choices, settings, int(fresh_user["gamble_success_streak"]), can_up, u_costs
             )
             await client.send_text(chat_id, msg, reply_markup=markup)
         else:
@@ -1073,9 +1127,12 @@ async def handle_telegram_update(update: dict[str, Any], client: TelegramClient)
             except Exception as exc:
                 logger.error("Failed to forward verification photo to ADMIN_CHAT_ID: %s", exc)
 
+        with get_db() as conn:
+            praise_rows = conn.execute("SELECT phrase FROM praise_phrases").fetchall()
+        praise_prefix = f"{random.choice(praise_rows)['phrase']}\n\n" if praise_rows else ""
         await client.send_text(
             chat_id,
-            f"Verification picture received and sent to the admin! You earned +{pts} pts (Balance: {new_balance} pts).",
+            f"{praise_prefix}Verification picture received and sent to the admin! You earned +{pts} pts (Balance: {new_balance} pts).",
             reply_markup=build_main_menu_markup(),
         )
         return
@@ -1102,10 +1159,10 @@ async def handle_telegram_update(update: dict[str, Any], client: TelegramClient)
             """
             INSERT INTO photos (
                 telegram_file_id, telegram_file_unique_id, local_filename,
-                uploaded_by, uploader_username, caption, uploaded_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                uploaded_by, uploader_user_id, uploader_username, caption, uploaded_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (file_id, file_unique_id, local_filename, full_name, username, caption, now),
+            (file_id, file_unique_id, local_filename, full_name, user_id, username, caption, now),
         )
         new_balance = adjust_user_points(conn, user_id, pts, "Uploaded clothing picture")
         conn.execute(
@@ -1277,6 +1334,7 @@ def api_auth_logout():
 
 class SendRequest(BaseModel):
     photo_ids: list[int]
+    recipient_user_id: Optional[str] = None
     caption: str = ""
     send_as_album: bool = True
 
@@ -1358,6 +1416,7 @@ def api_status():
 def api_list_photos(
     sort: Literal["least_recent", "newest", "most_used"] = Query("least_recent"),
     filter_by: Literal["all", "never_sent", "sent_today"] = Query("all", alias="filter"),
+    user_id: Optional[str] = Query(None),
 ):
     today = today_local_str()
     order_clause = {
@@ -1366,19 +1425,25 @@ def api_list_photos(
         "most_used": "p.times_selected DESC, p.uploaded_at DESC",
     }[sort]
 
-    where_clause = ""
+    conditions: list[str] = []
     params: list[Any] = [today]
+    if user_id:
+        conditions.append("p.uploader_user_id = ?")
+        params.append(user_id)
     if filter_by == "never_sent":
-        where_clause = "WHERE p.last_selected_at IS NULL"
+        conditions.append("p.last_selected_at IS NULL")
     elif filter_by == "sent_today":
-        where_clause = "WHERE EXISTS (SELECT 1 FROM selections s2 WHERE s2.photo_id = p.id AND s2.selected_date = ?)"
+        conditions.append("EXISTS (SELECT 1 FROM selections s2 WHERE s2.photo_id = p.id AND s2.selected_date = ?)")
         params.append(today)
+
+    where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
 
     query = f"""
         SELECT
             p.id,
             p.local_filename,
             p.uploaded_by,
+            p.uploader_user_id,
             p.uploader_username,
             p.caption,
             p.uploaded_at,
@@ -1397,6 +1462,7 @@ def api_list_photos(
             "id": r["id"],
             "url": f"/uploads/{r['local_filename']}",
             "uploaded_by": r["uploaded_by"],
+            "uploader_user_id": r["uploader_user_id"],
             "uploader_username": r["uploader_username"],
             "caption": r["caption"],
             "uploaded_at": r["uploaded_at"],
@@ -1409,7 +1475,10 @@ def api_list_photos(
 
 
 @app.post("/api/photos/upload")
-async def api_local_upload(file: UploadFile = File(...)):
+async def api_local_upload(
+    file: UploadFile = File(...),
+    user_id: Optional[str] = Form(None),
+):
     if not file.content_type or not file.content_type.startswith("image/"):
         raise HTTPException(status_code=400, detail="Only image files are supported.")
     ext = Path(file.filename or "image.jpg").suffix.lower() or ".jpg"
@@ -1419,13 +1488,25 @@ async def api_local_upload(file: UploadFile = File(...)):
     content = await file.read()
     dest.write_bytes(content)
 
+    uploaded_by = "Web Upload"
+    uploader_uid = ""
+    uploader_uname = ""
     with get_db() as conn:
+        if user_id:
+            u = conn.execute(
+                "SELECT telegram_user_id, display_name, username FROM users WHERE telegram_user_id = ?",
+                (user_id,),
+            ).fetchone()
+            if u:
+                uploaded_by = u["display_name"]
+                uploader_uid = u["telegram_user_id"]
+                uploader_uname = u["username"]
         cur = conn.execute(
             """
-            INSERT INTO photos (local_filename, uploaded_by, caption, uploaded_at)
-            VALUES (?, 'Web Upload', '', ?)
+            INSERT INTO photos (local_filename, uploaded_by, uploader_user_id, uploader_username, caption, uploaded_at)
+            VALUES (?, ?, ?, ?, '', ?)
             """,
-            (local_name, utc_now_iso()),
+            (local_name, uploaded_by, uploader_uid, uploader_uname, utc_now_iso()),
         )
         photo_id = cur.lastrowid
 
@@ -1435,9 +1516,7 @@ async def api_local_upload(file: UploadFile = File(...)):
 @app.post("/api/send")
 async def api_send_photos(req: SendRequest):
     if not tg_client.configured:
-        raise HTTPException(status_code=400, detail="TELEGRAM_BOT_TOKEN is not set in .env.")
-    if not TARGET_CHAT_ID:
-        raise HTTPException(status_code=400, detail="TARGET_CHAT_ID is not set in .env.")
+        raise HTTPException(status_code=400, detail="TELEGRAM_BOT_TOKEN is not set.")
     if not req.photo_ids:
         raise HTTPException(status_code=400, detail="Select at least one photo to send.")
 
@@ -1446,14 +1525,40 @@ async def api_send_photos(req: SendRequest):
 
     with get_db() as conn:
         rows = conn.execute(
-            f"SELECT id, local_filename FROM photos WHERE id IN ({placeholders})",
+            f"SELECT id, local_filename, uploader_user_id FROM photos WHERE id IN ({placeholders})",
             unique_ids,
         ).fetchall()
+
+        recipient_name = "Default Target"
+        if req.recipient_user_id:
+            u = conn.execute(
+                "SELECT chat_id, display_name FROM users WHERE telegram_user_id = ?",
+                (req.recipient_user_id,),
+            ).fetchone()
+            if not u:
+                raise HTTPException(status_code=404, detail="Selected recipient user not found.")
+            dest_chat_id = str(u["chat_id"])
+            recipient_name = u["display_name"]
+        else:
+            if not TARGET_CHAT_ID:
+                raise HTTPException(status_code=400, detail="Select a user first (or configure TARGET_CHAT_ID).")
+            dest_chat_id = TARGET_CHAT_ID
 
     row_map = {r["id"]: r for r in rows}
     missing = [pid for pid in unique_ids if pid not in row_map]
     if missing:
         raise HTTPException(status_code=404, detail=f"Photos not found: {missing}")
+
+    if req.recipient_user_id:
+        wrong_owner = [
+            pid for pid in unique_ids
+            if row_map[pid]["uploader_user_id"] and row_map[pid]["uploader_user_id"] != req.recipient_user_id
+        ]
+        if wrong_owner:
+            raise HTTPException(
+                status_code=400,
+                detail="You can only send a user's own uploaded photos to that user.",
+            )
 
     file_paths = []
     for pid in unique_ids:
@@ -1468,13 +1573,13 @@ async def api_send_photos(req: SendRequest):
                 batch = file_paths[i : i + 10]
                 batch_caption = req.caption if i == 0 else ""
                 if len(batch) == 1:
-                    await tg_client.send_photo_file(TARGET_CHAT_ID, batch[0], caption=batch_caption)
+                    await tg_client.send_photo_file(dest_chat_id, batch[0], caption=batch_caption)
                 else:
-                    await tg_client.send_media_group_files(TARGET_CHAT_ID, batch, caption=batch_caption)
+                    await tg_client.send_media_group_files(dest_chat_id, batch, caption=batch_caption)
         else:
             for idx, path in enumerate(file_paths):
                 cap = req.caption if idx == 0 else ""
-                await tg_client.send_photo_file(TARGET_CHAT_ID, path, caption=cap)
+                await tg_client.send_photo_file(dest_chat_id, path, caption=cap)
     except Exception as exc:
         logger.exception("Failed to send via Telegram: %s", exc)
         raise HTTPException(status_code=502, detail=f"Telegram send failed: {exc}")
@@ -1496,10 +1601,10 @@ async def api_send_photos(req: SendRequest):
                 INSERT INTO selections (photo_id, selected_at, selected_date, caption_sent, recipient_chat_id)
                 VALUES (?, ?, ?, ?, ?)
                 """,
-                (pid, now_iso, today, req.caption, TARGET_CHAT_ID),
+                (pid, now_iso, today, req.caption, dest_chat_id),
             )
 
-    return {"sent_count": len(unique_ids), "selected_at": now_iso}
+    return {"sent_count": len(unique_ids), "recipient": recipient_name, "selected_at": now_iso}
 
 
 @app.delete("/api/photos/{photo_id}")
@@ -1526,8 +1631,10 @@ def api_history(limit: int = Query(50, ge=1, le=200)):
                 s.selected_at,
                 s.selected_date,
                 s.caption_sent,
+                s.recipient_chat_id,
                 p.local_filename,
-                p.uploaded_by
+                p.uploaded_by,
+                COALESCE((SELECT u.display_name FROM users u WHERE u.chat_id = s.recipient_chat_id LIMIT 1), s.recipient_chat_id) AS recipient_name
             FROM selections s
             JOIN photos p ON p.id = s.photo_id
             ORDER BY s.selected_at DESC
@@ -1544,6 +1651,7 @@ def api_history(limit: int = Query(50, ge=1, le=200)):
             "caption_sent": r["caption_sent"],
             "url": f"/uploads/{r['local_filename']}",
             "uploaded_by": r["uploaded_by"],
+            "recipient_name": r["recipient_name"],
         }
         for r in rows
     ]
@@ -1596,10 +1704,20 @@ def api_update_settings(req: SettingsUpdate):
 
 
 @app.get("/api/rewards")
-def api_list_rewards():
+def api_list_rewards(user_id: Optional[str] = Query(None)):
     with get_db() as conn:
         rows = conn.execute("SELECT * FROM rewards ORDER BY active DESC, id ASC").fetchall()
-    return [dict(r) for r in rows]
+        if not user_id:
+            return [dict(r) for r in rows]
+        result = []
+        for r in rows:
+            item = dict(r)
+            u_cost, u_base, u_times = get_user_reward_pricing(conn, user_id, r)
+            item["cost"] = u_cost
+            item["base_cost"] = u_base
+            item["times_redeemed"] = u_times
+            result.append(item)
+        return result
 
 
 @app.post("/api/rewards")
@@ -1668,6 +1786,76 @@ def api_toggle_reward(reward_id: int):
     return dict(updated)
 
 
+
+
+class RewardEdit(BaseModel):
+    title: str
+    description: str = ""
+
+
+@app.patch("/api/rewards/{reward_id}")
+def api_edit_reward(reward_id: int, req: RewardEdit):
+    title = req.title.strip()
+    if not title:
+        raise HTTPException(status_code=400, detail="Reward title is required.")
+    with get_db() as conn:
+        row = conn.execute("SELECT id FROM rewards WHERE id = ?", (reward_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Reward not found")
+        conn.execute(
+            "UPDATE rewards SET title = ?, description = ? WHERE id = ?",
+            (title, req.description.strip(), reward_id),
+        )
+        updated = conn.execute("SELECT * FROM rewards WHERE id = ?", (reward_id,)).fetchone()
+    return dict(updated)
+
+
+@app.patch("/api/users/{telegram_user_id}/rewards/{reward_id}/cost")
+def api_set_user_reward_cost(telegram_user_id: str, reward_id: int, req: RewardCostUpdate):
+    if req.cost < 0:
+        raise HTTPException(status_code=400, detail="Cost must be 0 or greater.")
+    with get_db() as conn:
+        reward = conn.execute("SELECT * FROM rewards WHERE id = ?", (reward_id,)).fetchone()
+        if not reward:
+            raise HTTPException(status_code=404, detail="Reward not found")
+        existing = conn.execute(
+            "SELECT base_cost, times_redeemed FROM user_reward_prices WHERE telegram_user_id = ? AND reward_id = ?",
+            (telegram_user_id, reward_id),
+        ).fetchone()
+        if existing:
+            new_base = req.cost if req.reset_base else int(existing["base_cost"])
+            conn.execute(
+                "UPDATE user_reward_prices SET cost = ?, base_cost = ? WHERE telegram_user_id = ? AND reward_id = ?",
+                (req.cost, new_base, telegram_user_id, reward_id),
+            )
+        else:
+            conn.execute(
+                "INSERT INTO user_reward_prices (telegram_user_id, reward_id, cost, base_cost, times_redeemed) VALUES (?, ?, ?, ?, 0)",
+                (telegram_user_id, reward_id, req.cost, req.cost),
+            )
+        u_cost, u_base, u_times = get_user_reward_pricing(conn, telegram_user_id, reward)
+    return {"telegram_user_id": telegram_user_id, "reward_id": reward_id, "cost": u_cost, "base_cost": u_base, "times_redeemed": u_times}
+
+
+@app.post("/api/users/{telegram_user_id}/rewards/{reward_id}/reset-cost")
+def api_reset_user_reward_cost(telegram_user_id: str, reward_id: int):
+    with get_db() as conn:
+        reward = conn.execute("SELECT * FROM rewards WHERE id = ?", (reward_id,)).fetchone()
+        if not reward:
+            raise HTTPException(status_code=404, detail="Reward not found")
+        existing = conn.execute(
+            "SELECT base_cost FROM user_reward_prices WHERE telegram_user_id = ? AND reward_id = ?",
+            (telegram_user_id, reward_id),
+        ).fetchone()
+        if existing:
+            conn.execute(
+                "UPDATE user_reward_prices SET cost = base_cost WHERE telegram_user_id = ? AND reward_id = ?",
+                (telegram_user_id, reward_id),
+            )
+        u_cost, u_base, u_times = get_user_reward_pricing(conn, telegram_user_id, reward)
+    return {"telegram_user_id": telegram_user_id, "reward_id": reward_id, "cost": u_cost, "base_cost": u_base, "times_redeemed": u_times}
+
+
 @app.delete("/api/rewards/{reward_id}")
 def api_delete_reward(reward_id: int):
     with get_db() as conn:
@@ -1680,8 +1868,19 @@ def api_delete_reward(reward_id: int):
 
 @app.get("/api/users")
 def api_list_users():
+    today = today_local_str()
     with get_db() as conn:
-        users = conn.execute("SELECT * FROM users ORDER BY points DESC, updated_at DESC").fetchall()
+        users = conn.execute(
+            """
+            SELECT
+                u.*,
+                (SELECT COUNT(*) FROM photos p WHERE p.uploader_user_id = u.telegram_user_id) AS photo_count,
+                (SELECT COUNT(*) FROM selections s WHERE s.recipient_chat_id = u.chat_id AND s.selected_date = ?) AS sent_today_count
+            FROM users u
+            ORDER BY u.display_name COLLATE NOCASE ASC
+            """,
+            (today,),
+        ).fetchall()
         rewards_map = {
             int(r["id"]): r["title"]
             for r in conn.execute("SELECT id, title FROM rewards").fetchall()
@@ -1698,9 +1897,12 @@ def api_list_users():
         result.append(
             {
                 "telegram_user_id": u["telegram_user_id"],
+                "chat_id": u["chat_id"],
                 "display_name": u["display_name"],
                 "username": u["username"],
                 "points": u["points"],
+                "photo_count": u["photo_count"],
+                "sent_today_count": u["sent_today_count"],
                 "current_choices": choice_titles,
                 "updated_at": u["updated_at"],
             }
@@ -1818,3 +2020,41 @@ def api_backup_db():
         media_type="application/x-sqlite3",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+class PraiseCreate(BaseModel):
+    phrases: str
+
+
+@app.get("/api/praise")
+def api_list_praise():
+    with get_db() as conn:
+        rows = conn.execute("SELECT id, phrase, created_at FROM praise_phrases ORDER BY id DESC").fetchall()
+    return [dict(r) for r in rows]
+
+
+@app.post("/api/praise")
+def api_add_praise(req: PraiseCreate):
+    lines = [line.strip() for line in req.phrases.splitlines() if line.strip()]
+    if not lines:
+        raise HTTPException(status_code=400, detail="Enter at least one phrase.")
+    now = utc_now_iso()
+    created = []
+    with get_db() as conn:
+        for line in lines:
+            cur = conn.execute(
+                "INSERT INTO praise_phrases (phrase, created_at) VALUES (?, ?)",
+                (line, now),
+            )
+            created.append({"id": cur.lastrowid, "phrase": line, "created_at": now})
+    return created
+
+
+@app.delete("/api/praise/{phrase_id}")
+def api_delete_praise(phrase_id: int):
+    with get_db() as conn:
+        row = conn.execute("SELECT id FROM praise_phrases WHERE id = ?", (phrase_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Phrase not found")
+        conn.execute("DELETE FROM praise_phrases WHERE id = ?", (phrase_id,))
+    return {"deleted": phrase_id}
