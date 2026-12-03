@@ -177,6 +177,8 @@ def init_db() -> None:
                 local_filename TEXT NOT NULL,
                 caption TEXT DEFAULT '',
                 points_awarded INTEGER NOT NULL DEFAULT 0,
+                pending_points INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'approved',
                 created_at TEXT NOT NULL
             );
 
@@ -215,6 +217,12 @@ def init_db() -> None:
         photo_cols = {r[1] for r in conn.execute("PRAGMA table_info(photos)").fetchall()}
         if "uploader_user_id" not in photo_cols:
             conn.execute("ALTER TABLE photos ADD COLUMN uploader_user_id TEXT DEFAULT ''")
+
+        sub_cols = {r[1] for r in conn.execute("PRAGMA table_info(submissions)").fetchall()}
+        if "status" not in sub_cols:
+            conn.execute("ALTER TABLE submissions ADD COLUMN status TEXT NOT NULL DEFAULT 'approved'")
+        if "pending_points" not in sub_cols:
+            conn.execute("ALTER TABLE submissions ADD COLUMN pending_points INTEGER NOT NULL DEFAULT 0")
 
         user_cols = {r[1] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
         if "gamble_success_streak" not in user_cols:
@@ -502,11 +510,17 @@ class TelegramClient:
         return await self.call("answerCallbackQuery", data=data)
 
     async def send_photo_file(
-        self, chat_id: str | int, file_path: Path, caption: str = ""
+        self,
+        chat_id: str | int,
+        file_path: Path,
+        caption: str = "",
+        reply_markup: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         data: dict[str, Any] = {"chat_id": str(chat_id)}
         if caption:
             data["caption"] = caption
+        if reply_markup is not None:
+            data["reply_markup"] = json.dumps(reply_markup)
         with file_path.open("rb") as fh:
             return await self.call("sendPhoto", data=data, files={"photo": (file_path.name, fh)})
 
@@ -641,6 +655,85 @@ async def send_points_menu(
         f"Choose an option below:"
     )
     await client.send_text(chat_id, text, reply_markup=build_main_menu_markup())
+
+
+
+
+async def review_submission(
+    submission_id: int, approve: bool, client: TelegramClient
+) -> dict[str, Any]:
+    with get_db() as conn:
+        sub = conn.execute(
+            "SELECT * FROM submissions WHERE id = ?", (submission_id,)
+        ).fetchone()
+        if not sub:
+            raise HTTPException(status_code=404, detail="Submission not found")
+        if sub["status"] != "pending":
+            return {
+                "id": submission_id,
+                "status": sub["status"],
+                "already_reviewed": True,
+                "points_awarded": int(sub["points_awarded"]),
+            }
+
+        uid = str(sub["telegram_user_id"])
+        sub_type = sub["submission_type"]
+        pts = int(sub["pending_points"])
+        user = conn.execute(
+            "SELECT chat_id, display_name, points FROM users WHERE telegram_user_id = ?",
+            (uid,),
+        ).fetchone()
+        user_chat_id = user["chat_id"] if user else uid
+        user_name = user["display_name"] if user else uid
+
+        if approve:
+            new_balance = adjust_user_points(
+                conn, uid, pts, f"Approved {sub_type} picture"
+            )
+            conn.execute(
+                "UPDATE submissions SET status = 'approved', points_awarded = ? WHERE id = ?",
+                (pts, submission_id),
+            )
+            praise_prefix = ""
+            if sub_type == "verification":
+                praise_rows = conn.execute("SELECT phrase FROM praise_phrases").fetchall()
+                if praise_rows:
+                    praise_prefix = f"{random.choice(praise_rows)['phrase']}\n\n"
+            user_msg = (
+                f"{praise_prefix}Your {sub_type} picture was approved! "
+                f"You earned +{pts} pts (Balance: {new_balance} pts)."
+            )
+            result = {
+                "id": submission_id,
+                "status": "approved",
+                "already_reviewed": False,
+                "points_awarded": pts,
+                "user_name": user_name,
+                "new_balance": new_balance,
+            }
+        else:
+            conn.execute(
+                "UPDATE submissions SET status = 'rejected', points_awarded = 0 WHERE id = ?",
+                (submission_id,),
+            )
+            user_msg = f"Your {sub_type} picture wasn't approved this time, so no points were awarded."
+            result = {
+                "id": submission_id,
+                "status": "rejected",
+                "already_reviewed": False,
+                "points_awarded": 0,
+                "user_name": user_name,
+            }
+
+    if client.configured and user_chat_id:
+        try:
+            await client.send_text(
+                user_chat_id, user_msg, reply_markup=build_main_menu_markup()
+            )
+        except Exception as exc:
+            logger.error("Failed notifying user %s about submission review: %s", uid, exc)
+
+    return result
 
 
 async def handle_callback_query(
@@ -944,6 +1037,36 @@ async def handle_callback_query(
                 logger.error("Failed to notify ADMIN_CHAT_ID on reward redemption: %s", exc)
         return
 
+    if data.startswith("approve_sub:") or data.startswith("reject_sub:"):
+        is_admin = not ADMIN_CHAT_ID or str(chat_id) == ADMIN_CHAT_ID or user_id == ADMIN_CHAT_ID
+        if not is_admin:
+            await client.answer_callback_query(cb_id, text="Only the admin can approve or reject photos.", show_alert=True)
+            return
+        approve = data.startswith("approve_sub:")
+        try:
+            sub_id = int(data.split(":", 1)[1])
+        except ValueError:
+            await client.answer_callback_query(cb_id, text="Invalid submission.", show_alert=True)
+            return
+        try:
+            res = await review_submission(sub_id, approve=approve, client=client)
+        except HTTPException:
+            await client.answer_callback_query(cb_id, text="Submission not found.", show_alert=True)
+            return
+        if res["already_reviewed"]:
+            await client.answer_callback_query(cb_id, text=f"Already {res['status']}.", show_alert=True)
+            return
+        if approve:
+            await client.answer_callback_query(cb_id, text=f"Approved! Awarded +{res['points_awarded']} pts.")
+            await client.send_text(
+                chat_id,
+                f"Approved {res['user_name']}'s photo (+{res['points_awarded']} pts, new balance: {res['new_balance']} pts).",
+            )
+        else:
+            await client.answer_callback_query(cb_id, text="Rejected (0 pts awarded).")
+            await client.send_text(chat_id, f"Rejected {res['user_name']}'s photo (no points awarded).")
+        return
+
     await client.answer_callback_query(cb_id)
 
 
@@ -1100,39 +1223,50 @@ async def handle_telegram_update(update: dict[str, Any], client: TelegramClient)
     if upload_mode == "verification":
         local_filename = await client.download_file(file_id, UPLOADS_DIR)
         pts = settings["verification_points"]
+        now = utc_now_iso()
         with get_db() as conn:
-            new_balance = adjust_user_points(conn, user_id, pts, "Uploaded verification picture")
-            conn.execute(
+            cur = conn.execute(
                 """
-                INSERT INTO submissions (telegram_user_id, submission_type, local_filename, caption, points_awarded, created_at)
-                VALUES (?, 'verification', ?, ?, ?, ?)
+                INSERT INTO submissions (telegram_user_id, submission_type, local_filename, caption, points_awarded, pending_points, status, created_at)
+                VALUES (?, 'verification', ?, ?, 0, ?, 'pending', ?)
                 """,
-                (user_id, local_filename, caption, pts, utc_now_iso()),
+                (user_id, local_filename, caption, pts, now),
             )
+            sub_id = cur.lastrowid
             conn.execute(
                 "UPDATE users SET pending_upload_mode = NULL, updated_at = ? WHERE telegram_user_id = ?",
-                (utc_now_iso(), user_id),
+                (now, user_id),
             )
 
         if ADMIN_CHAT_ID:
             handle = f" (@{username})" if username else ""
             admin_cap = (
                 f"Verification picture from {full_name}{handle}\n"
-                f"Awarded: +{pts} pts (Balance: {new_balance} pts)"
+                f"Pending approval: +{pts} pts"
             )
             if caption:
                 admin_cap += f"\nCaption: {caption}"
+            approval_markup = {
+                "inline_keyboard": [
+                    [
+                        {"text": f"Approve (+{pts} pts)", "callback_data": f"approve_sub:{sub_id}"},
+                        {"text": "Reject", "callback_data": f"reject_sub:{sub_id}"},
+                    ]
+                ]
+            }
             try:
-                await client.send_photo_file(ADMIN_CHAT_ID, UPLOADS_DIR / local_filename, caption=admin_cap)
+                await client.send_photo_file(
+                    ADMIN_CHAT_ID,
+                    UPLOADS_DIR / local_filename,
+                    caption=admin_cap,
+                    reply_markup=approval_markup,
+                )
             except Exception as exc:
                 logger.error("Failed to forward verification photo to ADMIN_CHAT_ID: %s", exc)
 
-        with get_db() as conn:
-            praise_rows = conn.execute("SELECT phrase FROM praise_phrases").fetchall()
-        praise_prefix = f"{random.choice(praise_rows)['phrase']}\n\n" if praise_rows else ""
         await client.send_text(
             chat_id,
-            f"{praise_prefix}Verification picture received and sent to the admin! You earned +{pts} pts (Balance: {new_balance} pts).",
+            f"Verification picture received and sent to the admin for approval! You'll earn +{pts} pts once approved.",
             reply_markup=build_main_menu_markup(),
         )
         return
@@ -1164,14 +1298,14 @@ async def handle_telegram_update(update: dict[str, Any], client: TelegramClient)
             """,
             (file_id, file_unique_id, local_filename, full_name, user_id, username, caption, now),
         )
-        new_balance = adjust_user_points(conn, user_id, pts, "Uploaded clothing picture")
-        conn.execute(
+        cur = conn.execute(
             """
-            INSERT INTO submissions (telegram_user_id, submission_type, local_filename, caption, points_awarded, created_at)
-            VALUES (?, 'clothing', ?, ?, ?, ?)
+            INSERT INTO submissions (telegram_user_id, submission_type, local_filename, caption, points_awarded, pending_points, status, created_at)
+            VALUES (?, 'clothing', ?, ?, 0, ?, 'pending', ?)
             """,
             (user_id, local_filename, caption, pts, now),
         )
+        sub_id = cur.lastrowid
         conn.execute(
             "UPDATE users SET pending_upload_mode = NULL, updated_at = ? WHERE telegram_user_id = ?",
             (now, user_id),
@@ -1181,18 +1315,31 @@ async def handle_telegram_update(update: dict[str, Any], client: TelegramClient)
         handle = f" (@{username})" if username else ""
         admin_cap = (
             f"New clothing picture from {full_name}{handle} (added to web gallery)\n"
-            f"Awarded: +{pts} pts (Balance: {new_balance} pts)"
+            f"Pending approval: +{pts} pts"
         )
         if caption:
             admin_cap += f"\nCaption: {caption}"
+        approval_markup = {
+            "inline_keyboard": [
+                [
+                    {"text": f"Approve (+{pts} pts)", "callback_data": f"approve_sub:{sub_id}"},
+                    {"text": "Reject", "callback_data": f"reject_sub:{sub_id}"},
+                ]
+            ]
+        }
         try:
-            await client.send_photo_file(ADMIN_CHAT_ID, UPLOADS_DIR / local_filename, caption=admin_cap)
+            await client.send_photo_file(
+                ADMIN_CHAT_ID,
+                UPLOADS_DIR / local_filename,
+                caption=admin_cap,
+                reply_markup=approval_markup,
+            )
         except Exception as exc:
             logger.error("Failed to forward clothing photo to ADMIN_CHAT_ID: %s", exc)
 
     await client.send_text(
         chat_id,
-        f"Clothing picture saved to the gallery! You earned +{pts} pts (Balance: {new_balance} pts).",
+        f"Clothing picture saved to the gallery and sent for admin approval! You'll earn +{pts} pts once approved.",
         reply_markup=build_main_menu_markup(),
     )
 
@@ -1973,11 +2120,13 @@ def api_list_submissions(limit: int = Query(40, ge=1, le=200)):
                 s.local_filename,
                 s.caption,
                 s.points_awarded,
+                s.pending_points,
+                s.status,
                 s.created_at,
                 COALESCE(u.display_name, s.telegram_user_id) AS display_name
             FROM submissions s
             LEFT JOIN users u ON u.telegram_user_id = s.telegram_user_id
-            ORDER BY s.id DESC
+            ORDER BY CASE WHEN s.status = 'pending' THEN 0 ELSE 1 END ASC, s.id DESC
             LIMIT ?
             """,
             (limit,),
@@ -1989,11 +2138,23 @@ def api_list_submissions(limit: int = Query(40, ge=1, le=200)):
             "url": f"/uploads/{r['local_filename']}",
             "caption": r["caption"],
             "points_awarded": r["points_awarded"],
+            "pending_points": r["pending_points"],
+            "status": r["status"],
             "created_at": r["created_at"],
             "display_name": r["display_name"],
         }
         for r in rows
     ]
+
+
+@app.post("/api/submissions/{submission_id}/approve")
+async def api_approve_submission(submission_id: int):
+    return await review_submission(submission_id, approve=True, client=tg_client)
+
+
+@app.post("/api/submissions/{submission_id}/reject")
+async def api_reject_submission(submission_id: int):
+    return await review_submission(submission_id, approve=False, client=tg_client)
 
 
 @app.get("/api/backup/db")
