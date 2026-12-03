@@ -659,8 +659,26 @@ async def send_points_menu(
 
 
 
+def build_approval_markup(sub_id: int) -> dict[str, Any]:
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "Approve +1", "callback_data": f"approve_sub:{sub_id}:1"},
+                {"text": "Approve +2", "callback_data": f"approve_sub:{sub_id}:2"},
+                {"text": "Approve +3", "callback_data": f"approve_sub:{sub_id}:3"},
+            ],
+            [
+                {"text": "Reject", "callback_data": f"reject_sub:{sub_id}"},
+            ],
+        ]
+    }
+
+
 async def review_submission(
-    submission_id: int, approve: bool, client: TelegramClient
+    submission_id: int,
+    approve: bool,
+    client: TelegramClient,
+    points_override: Optional[int] = None,
 ) -> dict[str, Any]:
     with get_db() as conn:
         sub = conn.execute(
@@ -678,7 +696,7 @@ async def review_submission(
 
         uid = str(sub["telegram_user_id"])
         sub_type = sub["submission_type"]
-        pts = int(sub["pending_points"])
+        pts = int(points_override) if points_override is not None else int(sub["pending_points"])
         user = conn.execute(
             "SELECT chat_id, display_name, points FROM users WHERE telegram_user_id = ?",
             (uid,),
@@ -1043,13 +1061,21 @@ async def handle_callback_query(
             await client.answer_callback_query(cb_id, text="Only the admin can approve or reject photos.", show_alert=True)
             return
         approve = data.startswith("approve_sub:")
+        parts = data.split(":")
+        points_override: Optional[int] = None
         try:
-            sub_id = int(data.split(":", 1)[1])
-        except ValueError:
+            sub_id = int(parts[1])
+            if approve and len(parts) >= 3:
+                points_override = int(parts[2])
+                if points_override < 0 or points_override > 1000:
+                    raise ValueError("points out of range")
+        except (IndexError, ValueError):
             await client.answer_callback_query(cb_id, text="Invalid submission.", show_alert=True)
             return
         try:
-            res = await review_submission(sub_id, approve=approve, client=client)
+            res = await review_submission(
+                sub_id, approve=approve, client=client, points_override=points_override
+            )
         except HTTPException:
             await client.answer_callback_query(cb_id, text="Submission not found.", show_alert=True)
             return
@@ -1242,18 +1268,11 @@ async def handle_telegram_update(update: dict[str, Any], client: TelegramClient)
             handle = f" (@{username})" if username else ""
             admin_cap = (
                 f"Verification picture from {full_name}{handle}\n"
-                f"Pending approval: +{pts} pts"
+                f"Pending approval — choose points below:"
             )
             if caption:
                 admin_cap += f"\nCaption: {caption}"
-            approval_markup = {
-                "inline_keyboard": [
-                    [
-                        {"text": f"Approve (+{pts} pts)", "callback_data": f"approve_sub:{sub_id}"},
-                        {"text": "Reject", "callback_data": f"reject_sub:{sub_id}"},
-                    ]
-                ]
-            }
+            approval_markup = build_approval_markup(sub_id)
             try:
                 await client.send_photo_file(
                     ADMIN_CHAT_ID,
@@ -1266,7 +1285,7 @@ async def handle_telegram_update(update: dict[str, Any], client: TelegramClient)
 
         await client.send_text(
             chat_id,
-            f"Verification picture received and sent to the admin for approval! You'll earn +{pts} pts once approved.",
+            "Verification picture received and sent to the admin for approval! You'll receive your points once approved.",
             reply_markup=build_main_menu_markup(),
         )
         return
@@ -1315,18 +1334,11 @@ async def handle_telegram_update(update: dict[str, Any], client: TelegramClient)
         handle = f" (@{username})" if username else ""
         admin_cap = (
             f"New clothing picture from {full_name}{handle} (added to web gallery)\n"
-            f"Pending approval: +{pts} pts"
+            f"Pending approval — choose points below:"
         )
         if caption:
             admin_cap += f"\nCaption: {caption}"
-        approval_markup = {
-            "inline_keyboard": [
-                [
-                    {"text": f"Approve (+{pts} pts)", "callback_data": f"approve_sub:{sub_id}"},
-                    {"text": "Reject", "callback_data": f"reject_sub:{sub_id}"},
-                ]
-            ]
-        }
+        approval_markup = build_approval_markup(sub_id)
         try:
             await client.send_photo_file(
                 ADMIN_CHAT_ID,
@@ -1339,7 +1351,7 @@ async def handle_telegram_update(update: dict[str, Any], client: TelegramClient)
 
     await client.send_text(
         chat_id,
-        f"Clothing picture saved to the gallery and sent for admin approval! You'll earn +{pts} pts once approved.",
+        "Clothing picture saved to the gallery and sent for admin approval! You'll receive your points once approved.",
         reply_markup=build_main_menu_markup(),
     )
 
@@ -2147,9 +2159,21 @@ def api_list_submissions(limit: int = Query(40, ge=1, le=200)):
     ]
 
 
+class SubmissionApproveRequest(BaseModel):
+    points: Optional[int] = None
+
+
 @app.post("/api/submissions/{submission_id}/approve")
-async def api_approve_submission(submission_id: int):
-    return await review_submission(submission_id, approve=True, client=tg_client)
+async def api_approve_submission(
+    submission_id: int,
+    payload: Optional[SubmissionApproveRequest] = None,
+):
+    pts_override = payload.points if payload is not None else None
+    if pts_override is not None and (pts_override < 0 or pts_override > 1000):
+        raise HTTPException(status_code=400, detail="Points must be between 0 and 1000")
+    return await review_submission(
+        submission_id, approve=True, client=tg_client, points_override=pts_override
+    )
 
 
 @app.post("/api/submissions/{submission_id}/reject")
