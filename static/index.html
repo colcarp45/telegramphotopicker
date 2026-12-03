@@ -970,13 +970,15 @@
         const isPending = s.status === "pending";
         const isRejected = s.status === "rejected";
         const statusTag = isPending
-          ? `<span class="tag rarity-rare">Pending (+${s.pending_points} pts)</span>`
+          ? `<span class="tag rarity-rare">Pending</span>`
           : isRejected
             ? `<span class="tag past">Rejected</span>`
             : `<span class="tag today">Approved (+${s.points_awarded} pts)</span>`;
         const actionsHtml = isPending ? `
           <div class="item-actions">
-            <button class="btn sm primary" onclick="reviewSubmission(${s.id}, true)">Approve</button>
+            <button class="btn sm primary" onclick="reviewSubmission(${s.id}, true, 1)">+1</button>
+            <button class="btn sm primary" onclick="reviewSubmission(${s.id}, true, 2)">+2</button>
+            <button class="btn sm primary" onclick="reviewSubmission(${s.id}, true, 3)">+3</button>
             <button class="btn sm danger" onclick="reviewSubmission(${s.id}, false)">Reject</button>
           </div>
         ` : "";
@@ -1074,12 +1076,17 @@
       showToast("Points updated");
     };
 
-    window.reviewSubmission = async (id, approve) => {
+    window.reviewSubmission = async (id, approve, points = null) => {
       const action = approve ? "approve" : "reject";
-      const res = await fetch(`/api/submissions/${id}/${action}`, { method: "POST" });
+      const opts = { method: "POST" };
+      if (approve && points !== null) {
+        opts.headers = { "Content-Type": "application/json" };
+        opts.body = JSON.stringify({ points });
+      }
+      const res = await fetch(`/api/submissions/${id}/${action}`, opts);
       if (res.ok) {
         await loadRewardsDashboard();
-        showToast(approve ? "Photo approved & points awarded!" : "Photo rejected");
+        showToast(approve ? `Photo approved (+${points ?? ""} pts)!` : "Photo rejected");
       }
     };
 
