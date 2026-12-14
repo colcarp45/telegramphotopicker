@@ -957,7 +957,7 @@ def build_main_menu_markup(
 ) -> dict[str, Any]:
     rows: list[list[dict[str, str]]] = [
         [{"text": "Upload clothing", "callback_data": "action:upload_clothing"}],
-        [{"text": "Verify clothing", "callback_data": "action:upload_verification"}],
+        [{"text": "Upload verification picture", "callback_data": "action:upload_verification"}],
     ]
     if user_id:
         if conn is not None:
@@ -1094,7 +1094,7 @@ async def send_points_menu(
         f"Current Balance: {points} pts\n"
         f"{streak_line}\n"
         f"• Upload clothing: adds directly to your album\n"
-        f"• Verify clothing: +{v_pts} pt{'s' if v_pts != 1 else ''} when approved\n"
+        f"• Upload verification picture: +{v_pts} pt{'s' if v_pts != 1 else ''} when approved\n"
         f"• Quest tasks: +1 to +3 pts when approved (+{settings.get('quest_completion_bonus', 5)} bonus for finishing all today's tasks)\n\n"
         f"Choose an option below:"
     )
@@ -1258,7 +1258,7 @@ async def review_submission(
             label_text = (
                 f"{cat_name} task ({task_title})"
                 if sub_type == "quest_task" and cat_name
-                else ("clothing verification" if sub_type == "verification" else f"{sub_type} picture")
+                else ("verification picture" if sub_type == "verification" else f"{sub_type} picture")
             )
             user_msg = (
                 f"{praise_prefix}Your {label_text} was approved! "
@@ -1365,7 +1365,7 @@ async def handle_callback_query(
         await client.answer_callback_query(cb_id)
         await client.send_text(
             chat_id,
-            f"Ready for your clothing verification picture! Send the photo now — it stays private and earns +{v_pts} pt{'s' if v_pts != 1 else ''} once approved. (Send /cancel to cancel.)",
+            f"Ready for your verification picture! Send the photo now — it stays private and earns +{v_pts} pt{'s' if v_pts != 1 else ''} once approved. (Send /cancel to cancel.)",
         )
         return
 
@@ -2088,7 +2088,7 @@ async def handle_telegram_update(update: dict[str, Any], client: TelegramClient)
         if ADMIN_CHAT_ID:
             handle = f" (@{username})" if username else ""
             admin_cap = (
-                f"Clothing verification picture from {full_name}{handle}\n"
+                f"Verification picture from {full_name}{handle}\n"
                 f"Pending approval (+{pts} pt{'s' if pts != 1 else ''}):"
             )
             if caption:
@@ -2105,7 +2105,7 @@ async def handle_telegram_update(update: dict[str, Any], client: TelegramClient)
 
         await client.send_text(
             chat_id,
-            f"Clothing verification picture received and sent to the admin for approval! You'll earn +{pts} pt{'s' if pts != 1 else ''} once approved.",
+            f"Verification picture received and sent to the admin for approval! You'll earn +{pts} pt{'s' if pts != 1 else ''} once approved.",
             reply_markup=menu_markup,
         )
         return
