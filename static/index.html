@@ -597,7 +597,7 @@
       <div class="panel-grid">
         <div class="box">
           <h2>Verification Praise Phrases</h2>
-          <div class="last-sent" style="margin-bottom:10px;">Whenever you approve a clothing verification or quest task photo, the bot picks one random phrase from this list to include in its reply. Enter one phrase per line to add multiple at once.</div>
+          <div class="last-sent" style="margin-bottom:10px;">Whenever you approve a verification picture or quest task photo, the bot picks one random phrase from this list to include in its reply. Enter one phrase per line to add multiple at once.</div>
           <div class="form-row">
             <div class="field">
               <textarea id="praiseInput" rows="3" placeholder="Type one praise phrase per line..." style="width:100%; padding:8px 12px; border-radius:10px; border:1px solid var(--border); font-family:inherit; font-size:13px; resize:vertical;"></textarea>
@@ -1087,7 +1087,7 @@
         const isQuestTask = s.submission_type === "quest_task";
         const typeLabel = isQuestTask
           ? (s.category_name || "Quest Task")
-          : (s.submission_type === "verification" ? "Verify clothing" : s.submission_type);
+          : (s.submission_type === "verification" ? "Verification picture" : s.submission_type);
         const statusTag = isPending
           ? `<span class="tag rarity-rare">Pending</span>`
           : isRejected
