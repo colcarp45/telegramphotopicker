@@ -9,7 +9,8 @@ import sqlite3
 import tempfile
 import uuid
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from pathlib import Path
 from typing import Any, Literal, Optional
 
@@ -54,8 +55,8 @@ RARITY_ORDER = ("basic", "uncommon", "rare")
 RARITY_LABELS = {"basic": "Basic", "uncommon": "Uncommon", "rare": "Rare"}
 
 DEFAULT_SETTINGS = {
-    "clothing_points": "5",
-    "verification_points": "10",
+    "clothing_points": "0",
+    "verification_points": "1",
     "reroll_cost": "2",
     "reward_cost_increment": "5",
     "weight_basic": "65",
@@ -65,6 +66,16 @@ DEFAULT_SETTINGS = {
     "gamble_base_chance": "70",
     "gamble_chance_decay": "15",
     "gamble_min_chance": "10",
+    "quest_completion_bonus": "5",
+    "quest_send_hour_et": "6",
+    "nudge_enabled": "1",
+    "nudge_hour_et": "18",
+    "streak_3_bonus": "5",
+    "streak_7_bonus": "10",
+}
+
+DEFAULT_TEXT_SETTINGS = {
+    "nudge_message": "Hey! Just a quick reminder that you still have tasks left on today's quest — finish them before 6 AM Eastern to earn your bonus points!",
 }
 
 STARTER_REWARDS = [
@@ -80,6 +91,34 @@ STARTER_REWARDS = [
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def get_eastern_tz():
+    try:
+        return ZoneInfo("America/New_York")
+    except Exception:
+        return timezone(timedelta(hours=-5))
+
+
+def now_eastern() -> datetime:
+    return datetime.now(get_eastern_tz())
+
+
+def today_eastern_str(ref_dt: Optional[datetime] = None) -> str:
+    dt = ref_dt or now_eastern()
+    return dt.strftime("%Y-%m-%d")
+
+
+def quest_window_for_date(quest_date_str: str, send_hour: int = 6) -> tuple[str, str]:
+    tz = get_eastern_tz()
+    d = datetime.strptime(quest_date_str, "%Y-%m-%d").date()
+    start_et = datetime(d.year, d.month, d.day, send_hour, 0, 0, tzinfo=tz)
+    next_d = d + timedelta(days=1)
+    end_et = datetime(next_d.year, next_d.month, next_d.day, send_hour, 0, 0, tzinfo=tz)
+    return (
+        start_et.astimezone(timezone.utc).isoformat(timespec="seconds"),
+        end_et.astimezone(timezone.utc).isoformat(timespec="seconds"),
+    )
 
 
 def today_local_str() -> str:
@@ -202,6 +241,50 @@ def init_db() -> None:
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS quest_categories (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                active INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS quest_tasks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                category_id INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                active INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (category_id) REFERENCES quest_categories(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS daily_quests (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                telegram_user_id TEXT NOT NULL,
+                quest_date TEXT NOT NULL,
+                window_start TEXT NOT NULL,
+                window_end TEXT NOT NULL,
+                bonus_awarded INTEGER NOT NULL DEFAULT 0,
+                streak_bonus_awarded INTEGER NOT NULL DEFAULT 0,
+                nudge_sent INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                UNIQUE(telegram_user_id, quest_date)
+            );
+
+            CREATE TABLE IF NOT EXISTS daily_quest_items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                quest_id INTEGER NOT NULL,
+                category_id INTEGER,
+                category_name TEXT NOT NULL,
+                task_id INTEGER,
+                task_title TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                submission_id INTEGER,
+                submitted_at TEXT,
+                approved_at TEXT,
+                points_awarded INTEGER NOT NULL DEFAULT 0,
+                FOREIGN KEY (quest_id) REFERENCES daily_quests(id) ON DELETE CASCADE
+            );
             """
         )
 
@@ -224,11 +307,31 @@ def init_db() -> None:
         if "pending_points" not in sub_cols:
             conn.execute("ALTER TABLE submissions ADD COLUMN pending_points INTEGER NOT NULL DEFAULT 0")
 
+        if "quest_item_id" not in sub_cols:
+            conn.execute("ALTER TABLE submissions ADD COLUMN quest_item_id INTEGER")
+        if "category_name" not in sub_cols:
+            conn.execute("ALTER TABLE submissions ADD COLUMN category_name TEXT DEFAULT ''")
+        if "task_title" not in sub_cols:
+            conn.execute("ALTER TABLE submissions ADD COLUMN task_title TEXT DEFAULT ''")
+
         user_cols = {r[1] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
         if "gamble_success_streak" not in user_cols:
             conn.execute("ALTER TABLE users ADD COLUMN gamble_success_streak INTEGER NOT NULL DEFAULT 0")
+        if "quests_enabled" not in user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN quests_enabled INTEGER NOT NULL DEFAULT 0")
+        if "quest_streak" not in user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN quest_streak INTEGER NOT NULL DEFAULT 0")
+        if "best_quest_streak" not in user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN best_quest_streak INTEGER NOT NULL DEFAULT 0")
+        if "last_completed_quest_date" not in user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN last_completed_quest_date TEXT")
 
         for key, val in DEFAULT_SETTINGS.items():
+            conn.execute(
+                "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
+                (key, val),
+            )
+        for key, val in DEFAULT_TEXT_SETTINGS.items():
             conn.execute(
                 "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
                 (key, val),
@@ -254,6 +357,110 @@ def get_settings(conn: sqlite3.Connection) -> dict[str, int]:
             except ValueError:
                 pass
     return data
+
+
+def get_text_setting(conn: sqlite3.Connection, key: str) -> str:
+    row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+    if row and row["value"] is not None:
+        return str(row["value"])
+    return DEFAULT_TEXT_SETTINGS.get(key, "")
+
+
+def get_active_quest_items(
+    conn: sqlite3.Connection, user_id: str, now_utc: Optional[str] = None
+) -> tuple[Optional[sqlite3.Row], list[sqlite3.Row]]:
+    now_iso = now_utc or utc_now_iso()
+    quest = conn.execute(
+        """
+        SELECT * FROM daily_quests
+        WHERE telegram_user_id = ? AND window_end >= ?
+        ORDER BY quest_date DESC, id DESC
+        LIMIT 1
+        """,
+        (user_id, now_iso),
+    ).fetchone()
+    if not quest:
+        return None, []
+    items = conn.execute(
+        "SELECT * FROM daily_quest_items WHERE quest_id = ? ORDER BY id ASC",
+        (quest["id"],),
+    ).fetchall()
+    return quest, items
+
+
+def create_daily_quest_for_user(
+    conn: sqlite3.Connection,
+    user_id: str,
+    quest_date: str,
+    force_reroll: bool = False,
+) -> tuple[Optional[sqlite3.Row], list[sqlite3.Row], bool]:
+    existing = conn.execute(
+        "SELECT * FROM daily_quests WHERE telegram_user_id = ? AND quest_date = ?",
+        (user_id, quest_date),
+    ).fetchone()
+    if existing and not force_reroll:
+        items = conn.execute(
+            "SELECT * FROM daily_quest_items WHERE quest_id = ? ORDER BY id ASC",
+            (existing["id"],),
+        ).fetchall()
+        return existing, items, False
+
+    cats = conn.execute(
+        """
+        SELECT c.id, c.name
+        FROM quest_categories c
+        WHERE c.active = 1
+          AND EXISTS (SELECT 1 FROM quest_tasks t WHERE t.category_id = c.id AND t.active = 1)
+        ORDER BY c.id ASC
+        """
+    ).fetchall()
+    if not cats:
+        return None, [], False
+
+    if existing and force_reroll:
+        conn.execute("DELETE FROM daily_quests WHERE id = ?", (existing["id"],))
+
+    settings = get_settings(conn)
+    send_hour = settings.get("quest_send_hour_et", 6)
+    window_start, window_end = quest_window_for_date(quest_date, send_hour=send_hour)
+
+    min_k = min(3, len(cats))
+    max_k = min(5, len(cats))
+    num_tasks = random.randint(min_k, max_k)
+    chosen_cats = random.sample(list(cats), num_tasks)
+
+    now_iso = utc_now_iso()
+    cur = conn.execute(
+        """
+        INSERT INTO daily_quests (telegram_user_id, quest_date, window_start, window_end, bonus_awarded, streak_bonus_awarded, nudge_sent, created_at)
+        VALUES (?, ?, ?, ?, 0, 0, 0, ?)
+        """,
+        (user_id, quest_date, window_start, window_end, now_iso),
+    )
+    quest_id = cur.lastrowid
+
+    for cat in chosen_cats:
+        tasks = conn.execute(
+            "SELECT id, title FROM quest_tasks WHERE category_id = ? AND active = 1",
+            (cat["id"],),
+        ).fetchall()
+        if not tasks:
+            continue
+        chosen_task = random.choice(tasks)
+        conn.execute(
+            """
+            INSERT INTO daily_quest_items (quest_id, category_id, category_name, task_id, task_title, status)
+            VALUES (?, ?, ?, ?, ?, 'pending')
+            """,
+            (quest_id, cat["id"], cat["name"], chosen_task["id"], chosen_task["title"]),
+        )
+
+    quest = conn.execute("SELECT * FROM daily_quests WHERE id = ?", (quest_id,)).fetchone()
+    items = conn.execute(
+        "SELECT * FROM daily_quest_items WHERE quest_id = ? ORDER BY id ASC",
+        (quest_id,),
+    ).fetchall()
+    return quest, items, True
 
 
 def upsert_user(
@@ -553,13 +760,40 @@ class TelegramClient:
 tg_client = TelegramClient(TELEGRAM_BOT_TOKEN)
 
 
-def build_main_menu_markup() -> dict[str, Any]:
+def build_main_menu_markup(
+    conn: Optional[sqlite3.Connection] = None, user_id: Optional[str] = None
+) -> dict[str, Any]:
+    rows: list[list[dict[str, str]]] = [
+        [{"text": "Upload clothing", "callback_data": "action:upload_clothing"}],
+        [{"text": "Verify clothing", "callback_data": "action:upload_verification"}],
+    ]
+    if user_id:
+        if conn is not None:
+            _, items = get_active_quest_items(conn, user_id)
+        else:
+            with get_db() as tmp_conn:
+                _, items = get_active_quest_items(tmp_conn, user_id)
+        for item in items:
+            rows.append(
+                [
+                    {
+                        "text": f"Verify {item['category_name']}",
+                        "callback_data": f"action:verify_task:{item['id']}",
+                    }
+                ]
+            )
+    rows.append([{"text": "Select a Reward (3 Random Choices)", "callback_data": "action:rewards"}])
+    rows.append([{"text": "Points History", "callback_data": "action:history"}])
+    return {"inline_keyboard": rows}
+
+
+def build_clothing_verify_markup(sub_id: int, pts: int) -> dict[str, Any]:
     return {
         "inline_keyboard": [
-            [{"text": "Upload Clothing Picture", "callback_data": "action:upload_clothing"}],
-            [{"text": "Upload Verification Picture", "callback_data": "action:upload_verification"}],
-            [{"text": "Select a Reward (3 Random Choices)", "callback_data": "action:rewards"}],
-            [{"text": "Points History", "callback_data": "action:history"}],
+            [
+                {"text": f"Approve (+{pts} pt{'s' if pts != 1 else ''})", "callback_data": f"approve_sub:{sub_id}:{pts}"},
+                {"text": "Reject", "callback_data": f"reject_sub:{sub_id}"},
+            ]
         ]
     }
 
@@ -643,18 +877,24 @@ async def send_points_menu(
 ) -> None:
     with get_db() as conn:
         user = conn.execute(
-            "SELECT points FROM users WHERE telegram_user_id = ?", (user_id,)
+            "SELECT points, quest_streak FROM users WHERE telegram_user_id = ?", (user_id,)
         ).fetchone()
         settings = get_settings(conn)
+        markup = build_main_menu_markup(conn, user_id)
     points = int(user["points"]) if user else 0
+    streak = int(user["quest_streak"]) if user else 0
+    streak_line = f"Current Streak: 🔥 {streak} day{'s' if streak != 1 else ''}\n" if streak > 0 else ""
+    v_pts = settings.get("verification_points", 1)
     text = (
         f"Points & Rewards Menu\n"
-        f"Current Balance: {points} pts\n\n"
-        f"• Clothing picture: +{settings['clothing_points']} pts\n"
-        f"• Verification picture: +{settings['verification_points']} pts\n\n"
+        f"Current Balance: {points} pts\n"
+        f"{streak_line}\n"
+        f"• Upload clothing: adds directly to your album\n"
+        f"• Verify clothing: +{v_pts} pt{'s' if v_pts != 1 else ''} when approved\n"
+        f"• Quest tasks: +1 to +3 pts when approved (+{settings.get('quest_completion_bonus', 5)} bonus for finishing all today's tasks)\n\n"
         f"Choose an option below:"
     )
-    await client.send_text(chat_id, text, reply_markup=build_main_menu_markup())
+    await client.send_text(chat_id, text, reply_markup=markup)
 
 
 
@@ -696,36 +936,141 @@ async def review_submission(
 
         uid = str(sub["telegram_user_id"])
         sub_type = sub["submission_type"]
+        quest_item_id = sub["quest_item_id"]
+        cat_name = sub["category_name"] or ""
+        task_title = sub["task_title"] or ""
         pts = int(points_override) if points_override is not None else int(sub["pending_points"])
         user = conn.execute(
-            "SELECT chat_id, display_name, points FROM users WHERE telegram_user_id = ?",
+            "SELECT chat_id, display_name, points, quest_streak, best_quest_streak, last_completed_quest_date FROM users WHERE telegram_user_id = ?",
             (uid,),
         ).fetchone()
         user_chat_id = user["chat_id"] if user else uid
         user_name = user["display_name"] if user else uid
+        settings = get_settings(conn)
+        bonus_awarded_now = 0
+        streak_bonus_now = 0
+        new_streak = int(user["quest_streak"]) if user else 0
+        admin_bonus_note = ""
 
         if approve:
-            new_balance = adjust_user_points(
-                conn, uid, pts, f"Approved {sub_type} picture"
-            )
+            reason_label = f"Approved {cat_name} task" if sub_type == "quest_task" and cat_name else f"Approved {sub_type} picture"
+            new_balance = adjust_user_points(conn, uid, pts, reason_label)
             conn.execute(
                 "UPDATE submissions SET status = 'approved', points_awarded = ? WHERE id = ?",
                 (pts, submission_id),
             )
             praise_prefix = ""
-            if sub_type == "verification":
+            if sub_type in ("verification", "quest_task"):
                 praise_rows = conn.execute("SELECT phrase FROM praise_phrases").fetchall()
                 if praise_rows:
                     praise_prefix = f"{random.choice(praise_rows)['phrase']}\n\n"
-            user_msg = (
-                f"{praise_prefix}Your {sub_type} picture was approved! "
-                f"You earned +{pts} pts (Balance: {new_balance} pts)."
+
+            bonus_lines = []
+            if sub_type == "quest_task" and quest_item_id:
+                now_iso = utc_now_iso()
+                conn.execute(
+                    """
+                    UPDATE daily_quest_items
+                    SET status = 'approved', approved_at = ?, points_awarded = ?
+                    WHERE id = ?
+                    """,
+                    (now_iso, pts, quest_item_id),
+                )
+                qi_row = conn.execute(
+                    "SELECT quest_id FROM daily_quest_items WHERE id = ?", (quest_item_id,)
+                ).fetchone()
+                if qi_row:
+                    quest = conn.execute(
+                        "SELECT * FROM daily_quests WHERE id = ?", (qi_row["quest_id"],)
+                    ).fetchone()
+                    if quest and not quest["bonus_awarded"]:
+                        all_items = conn.execute(
+                            "SELECT status, submitted_at FROM daily_quest_items WHERE quest_id = ?",
+                            (quest["id"],),
+                        ).fetchall()
+                        if all_items and all(
+                            it["status"] == "approved"
+                            and it["submitted_at"]
+                            and it["submitted_at"] <= quest["window_end"]
+                            for it in all_items
+                        ):
+                            comp_bonus = settings.get("quest_completion_bonus", 5)
+                            if comp_bonus > 0:
+                                new_balance = adjust_user_points(
+                                    conn, uid, comp_bonus, f"Completed all quest tasks ({quest['quest_date']})"
+                                )
+                                bonus_awarded_now = comp_bonus
+
+                            q_date = datetime.strptime(quest["quest_date"], "%Y-%m-%d").date()
+                            prev_date_str = (q_date - timedelta(days=1)).strftime("%Y-%m-%d")
+                            last_done = user["last_completed_quest_date"] if user else None
+                            cur_streak = int(user["quest_streak"]) if user else 0
+                            best_streak = int(user["best_quest_streak"]) if user else 0
+                            if last_done == prev_date_str:
+                                new_streak = cur_streak + 1
+                            elif last_done == quest["quest_date"]:
+                                new_streak = max(cur_streak, 1)
+                            else:
+                                new_streak = 1
+                            best_streak = max(best_streak, new_streak)
+                            conn.execute(
+                                """
+                                UPDATE users
+                                SET quest_streak = ?, best_quest_streak = ?, last_completed_quest_date = ?, updated_at = ?
+                                WHERE telegram_user_id = ?
+                                """,
+                                (new_streak, best_streak, quest["quest_date"], now_iso, uid),
+                            )
+
+                            s3 = settings.get("streak_3_bonus", 5)
+                            s7 = settings.get("streak_7_bonus", 10)
+                            if new_streak == 3 and s3 > 0:
+                                streak_bonus_now = s3
+                            elif new_streak > 0 and new_streak % 7 == 0 and s7 > 0:
+                                streak_bonus_now = s7
+                            if streak_bonus_now > 0:
+                                new_balance = adjust_user_points(
+                                    conn, uid, streak_bonus_now, f"{new_streak}-day quest streak milestone!"
+                                )
+
+                            conn.execute(
+                                "UPDATE daily_quests SET bonus_awarded = 1, streak_bonus_awarded = ? WHERE id = ?",
+                                (streak_bonus_now, quest["id"]),
+                            )
+                            bonus_lines.append(
+                                f"🎉 All tasks completed! You earned +{bonus_awarded_now} bonus pts! 🔥 {new_streak}-day streak!"
+                            )
+                            if streak_bonus_now > 0:
+                                bonus_lines.append(
+                                    f"🏆 {new_streak}-day streak milestone bonus: +{streak_bonus_now} extra pts!"
+                                )
+                            admin_bonus_note = (
+                                f"🎉 {user_name} completed all tasks for {quest['quest_date']} "
+                                f"(+{bonus_awarded_now} bonus pts, 🔥 {new_streak}-day streak"
+                                + (f", +{streak_bonus_now} streak milestone pts" if streak_bonus_now else "")
+                                + f", balance: {new_balance} pts)."
+                            )
+
+            label_text = (
+                f"{cat_name} task ({task_title})"
+                if sub_type == "quest_task" and cat_name
+                else ("clothing verification" if sub_type == "verification" else f"{sub_type} picture")
             )
+            user_msg = (
+                f"{praise_prefix}Your {label_text} was approved! "
+                f"You earned +{pts} pt{'s' if pts != 1 else ''} (Balance: {new_balance} pts)."
+            )
+            if bonus_lines:
+                user_msg += "\n\n" + "\n".join(bonus_lines) + f"\nNew Balance: {new_balance} pts."
+
             result = {
                 "id": submission_id,
                 "status": "approved",
                 "already_reviewed": False,
                 "points_awarded": pts,
+                "bonus_awarded": bonus_awarded_now,
+                "streak_bonus_awarded": streak_bonus_now,
+                "quest_streak": new_streak,
                 "user_name": user_name,
                 "new_balance": new_balance,
             }
@@ -734,7 +1079,13 @@ async def review_submission(
                 "UPDATE submissions SET status = 'rejected', points_awarded = 0 WHERE id = ?",
                 (submission_id,),
             )
-            user_msg = f"Your {sub_type} picture wasn't approved this time, so no points were awarded."
+            if sub_type == "quest_task" and quest_item_id:
+                conn.execute(
+                    "UPDATE daily_quest_items SET status = 'pending', submission_id = NULL, submitted_at = NULL WHERE id = ?",
+                    (quest_item_id,),
+                )
+            label_text = f"{cat_name} task" if sub_type == "quest_task" and cat_name else f"{sub_type} picture"
+            user_msg = f"Your {label_text} wasn't approved this time, so no points were awarded. You can submit another photo if you'd like!"
             result = {
                 "id": submission_id,
                 "status": "rejected",
@@ -742,14 +1093,19 @@ async def review_submission(
                 "points_awarded": 0,
                 "user_name": user_name,
             }
+        menu_markup = build_main_menu_markup(conn, uid)
 
     if client.configured and user_chat_id:
         try:
-            await client.send_text(
-                user_chat_id, user_msg, reply_markup=build_main_menu_markup()
-            )
+            await client.send_text(user_chat_id, user_msg, reply_markup=menu_markup)
         except Exception as exc:
             logger.error("Failed notifying user %s about submission review: %s", uid, exc)
+
+    if admin_bonus_note and client.configured and ADMIN_CHAT_ID:
+        try:
+            await client.send_text(ADMIN_CHAT_ID, admin_bonus_note)
+        except Exception as exc:
+            logger.error("Failed notifying admin about quest bonus: %s", exc)
 
     return result
 
@@ -791,7 +1147,7 @@ async def handle_callback_query(
         await client.answer_callback_query(cb_id)
         await client.send_text(
             chat_id,
-            f"Ready for your clothing picture! Send the photo now to add it to the gallery and earn +{settings['clothing_points']} pts. (Send /cancel to cancel.)",
+            "Ready for your clothing picture! Send the photo now to add it directly to your album. (Send /cancel to cancel.)",
         )
         return
 
@@ -801,10 +1157,44 @@ async def handle_callback_query(
                 "UPDATE users SET pending_upload_mode = 'verification', updated_at = ? WHERE telegram_user_id = ?",
                 (utc_now_iso(), user_id),
             )
+        v_pts = settings.get("verification_points", 1)
         await client.answer_callback_query(cb_id)
         await client.send_text(
             chat_id,
-            f"Ready for your verification picture! Send the photo now — it will be forwarded directly to the admin and earn +{settings['verification_points']} pts. (Send /cancel to cancel.)",
+            f"Ready for your clothing verification picture! Send the photo now — it stays private and earns +{v_pts} pt{'s' if v_pts != 1 else ''} once approved. (Send /cancel to cancel.)",
+        )
+        return
+
+    if data.startswith("action:verify_task:"):
+        try:
+            quest_item_id = int(data.split(":", 2)[2])
+        except (IndexError, ValueError):
+            await client.answer_callback_query(cb_id, text="Invalid task.", show_alert=True)
+            return
+        with get_db() as conn:
+            item = conn.execute(
+                """
+                SELECT qi.*, dq.telegram_user_id
+                FROM daily_quest_items qi
+                JOIN daily_quests dq ON dq.id = qi.quest_id
+                WHERE qi.id = ?
+                """,
+                (quest_item_id,),
+            ).fetchone()
+            if not item or str(item["telegram_user_id"]) != user_id:
+                await client.answer_callback_query(cb_id, text="Task not found.", show_alert=True)
+                return
+            if item["status"] == "approved":
+                await client.answer_callback_query(cb_id, text="You already completed this task!", show_alert=True)
+                return
+            conn.execute(
+                "UPDATE users SET pending_upload_mode = ?, updated_at = ? WHERE telegram_user_id = ?",
+                (f"quest_task:{quest_item_id}", utc_now_iso(), user_id),
+            )
+        await client.answer_callback_query(cb_id)
+        await client.send_text(
+            chat_id,
+            f"Ready to verify [{item['category_name']}]: {item['task_title']}\nSend your private verification photo now (+1 to +3 pts when approved). (Send /cancel to cancel.)",
         )
         return
 
@@ -1246,9 +1636,87 @@ async def handle_telegram_update(update: dict[str, Any], client: TelegramClient)
     upload_mode = (user_row["pending_upload_mode"] if user_row else None) or "clothing"
     caption = (message.get("caption") or "").strip()
 
+    if upload_mode.startswith("quest_task:"):
+        try:
+            quest_item_id = int(upload_mode.split(":", 1)[1])
+        except ValueError:
+            quest_item_id = 0
+        with get_db() as conn:
+            item = conn.execute(
+                """
+                SELECT qi.*, dq.telegram_user_id
+                FROM daily_quest_items qi
+                JOIN daily_quests dq ON dq.id = qi.quest_id
+                WHERE qi.id = ?
+                """,
+                (quest_item_id,),
+            ).fetchone()
+        if not item or str(item["telegram_user_id"]) != user_id:
+            with get_db() as conn:
+                conn.execute(
+                    "UPDATE users SET pending_upload_mode = NULL, updated_at = ? WHERE telegram_user_id = ?",
+                    (utc_now_iso(), user_id),
+                )
+            await client.send_text(chat_id, "That quest task is no longer active. Please pick an option from /menu.")
+            return
+
+        local_filename = await client.download_file(file_id, UPLOADS_DIR)
+        now = utc_now_iso()
+        with get_db() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO submissions (
+                    telegram_user_id, submission_type, local_filename, caption,
+                    points_awarded, pending_points, status, quest_item_id, category_name, task_title, created_at
+                ) VALUES (?, 'quest_task', ?, ?, 0, 1, 'pending', ?, ?, ?, ?)
+                """,
+                (user_id, local_filename, caption, quest_item_id, item["category_name"], item["task_title"], now),
+            )
+            sub_id = cur.lastrowid
+            conn.execute(
+                """
+                UPDATE daily_quest_items
+                SET status = 'submitted', submission_id = ?, submitted_at = ?
+                WHERE id = ?
+                """,
+                (sub_id, now, quest_item_id),
+            )
+            conn.execute(
+                "UPDATE users SET pending_upload_mode = NULL, updated_at = ? WHERE telegram_user_id = ?",
+                (now, user_id),
+            )
+            menu_markup = build_main_menu_markup(conn, user_id)
+
+        if ADMIN_CHAT_ID:
+            handle = f" (@{username})" if username else ""
+            admin_cap = (
+                f"Quest task verification from {full_name}{handle}\n"
+                f"Category: {item['category_name']}\n"
+                f"Task: {item['task_title']}\n"
+                f"Choose points to award:"
+            )
+            if caption:
+                admin_cap += f"\nCaption: {caption}"
+            try:
+                await client.send_photo_file(
+                    ADMIN_CHAT_ID,
+                    UPLOADS_DIR / local_filename,
+                    caption=admin_cap,
+                    reply_markup=build_approval_markup(sub_id),
+                )
+            except Exception as exc:
+                logger.error("Failed to forward quest task photo to ADMIN_CHAT_ID: %s", exc)
+
+        await client.send_text(
+            chat_id,
+            f"Verification photo for [{item['category_name']}] received and sent to the admin for approval! You'll receive your points once approved.",
+            reply_markup=menu_markup,
+        )
+        return
+
     if upload_mode == "verification":
         local_filename = await client.download_file(file_id, UPLOADS_DIR)
-        pts = settings["verification_points"]
+        pts = settings.get("verification_points", 1)
         now = utc_now_iso()
         with get_db() as conn:
             cur = conn.execute(
@@ -1263,34 +1731,34 @@ async def handle_telegram_update(update: dict[str, Any], client: TelegramClient)
                 "UPDATE users SET pending_upload_mode = NULL, updated_at = ? WHERE telegram_user_id = ?",
                 (now, user_id),
             )
+            menu_markup = build_main_menu_markup(conn, user_id)
 
         if ADMIN_CHAT_ID:
             handle = f" (@{username})" if username else ""
             admin_cap = (
-                f"Verification picture from {full_name}{handle}\n"
-                f"Pending approval — choose points below:"
+                f"Clothing verification picture from {full_name}{handle}\n"
+                f"Pending approval (+{pts} pt{'s' if pts != 1 else ''}):"
             )
             if caption:
                 admin_cap += f"\nCaption: {caption}"
-            approval_markup = build_approval_markup(sub_id)
             try:
                 await client.send_photo_file(
                     ADMIN_CHAT_ID,
                     UPLOADS_DIR / local_filename,
                     caption=admin_cap,
-                    reply_markup=approval_markup,
+                    reply_markup=build_clothing_verify_markup(sub_id, pts),
                 )
             except Exception as exc:
                 logger.error("Failed to forward verification photo to ADMIN_CHAT_ID: %s", exc)
 
         await client.send_text(
             chat_id,
-            "Verification picture received and sent to the admin for approval! You'll receive your points once approved.",
-            reply_markup=build_main_menu_markup(),
+            f"Clothing verification picture received and sent to the admin for approval! You'll earn +{pts} pt{'s' if pts != 1 else ''} once approved.",
+            reply_markup=menu_markup,
         )
         return
 
-    # Clothing picture (default gallery upload + points)
+    # Upload clothing (goes straight into user's album, NO points and NO approval needed)
     with get_db() as conn:
         existing = conn.execute(
             "SELECT id FROM photos WHERE telegram_file_unique_id = ?", (file_unique_id,)
@@ -1300,11 +1768,10 @@ async def handle_telegram_update(update: dict[str, Any], client: TelegramClient)
                 "UPDATE users SET pending_upload_mode = NULL, updated_at = ? WHERE telegram_user_id = ?",
                 (utc_now_iso(), user_id),
             )
-            await client.send_text(chat_id, "That clothing picture is already in the gallery!")
+            await client.send_text(chat_id, "That clothing picture is already in your album!")
             return
 
     local_filename = await client.download_file(file_id, UPLOADS_DIR)
-    pts = settings["clothing_points"]
     now = utc_now_iso()
 
     with get_db() as conn:
@@ -1317,42 +1784,16 @@ async def handle_telegram_update(update: dict[str, Any], client: TelegramClient)
             """,
             (file_id, file_unique_id, local_filename, full_name, user_id, username, caption, now),
         )
-        cur = conn.execute(
-            """
-            INSERT INTO submissions (telegram_user_id, submission_type, local_filename, caption, points_awarded, pending_points, status, created_at)
-            VALUES (?, 'clothing', ?, ?, 0, ?, 'pending', ?)
-            """,
-            (user_id, local_filename, caption, pts, now),
-        )
-        sub_id = cur.lastrowid
         conn.execute(
             "UPDATE users SET pending_upload_mode = NULL, updated_at = ? WHERE telegram_user_id = ?",
             (now, user_id),
         )
-
-    if ADMIN_CHAT_ID:
-        handle = f" (@{username})" if username else ""
-        admin_cap = (
-            f"New clothing picture from {full_name}{handle} (added to web gallery)\n"
-            f"Pending approval — choose points below:"
-        )
-        if caption:
-            admin_cap += f"\nCaption: {caption}"
-        approval_markup = build_approval_markup(sub_id)
-        try:
-            await client.send_photo_file(
-                ADMIN_CHAT_ID,
-                UPLOADS_DIR / local_filename,
-                caption=admin_cap,
-                reply_markup=approval_markup,
-            )
-        except Exception as exc:
-            logger.error("Failed to forward clothing photo to ADMIN_CHAT_ID: %s", exc)
+        menu_markup = build_main_menu_markup(conn, user_id)
 
     await client.send_text(
         chat_id,
-        "Clothing picture saved to the gallery and sent for admin approval! You'll receive your points once approved.",
-        reply_markup=build_main_menu_markup(),
+        "Clothing picture added to your album!",
+        reply_markup=menu_markup,
     )
 
 
@@ -1402,23 +1843,156 @@ async def poll_telegram_loop(stop_event: asyncio.Event) -> None:
                 pass
 
 
+async def send_quest_to_user(
+    client: TelegramClient,
+    user_row: sqlite3.Row,
+    quest_date: str,
+    force_reroll: bool = False,
+) -> dict[str, Any]:
+    uid = str(user_row["telegram_user_id"])
+    chat_id = user_row["chat_id"]
+    with get_db() as conn:
+        quest, items, created = create_daily_quest_for_user(
+            conn, uid, quest_date, force_reroll=force_reroll
+        )
+        if not quest or not items:
+            return {"telegram_user_id": uid, "sent": False, "reason": "No active categories/tasks configured"}
+        if not created and not force_reroll:
+            return {"telegram_user_id": uid, "sent": False, "reason": "Already sent today"}
+        settings = get_settings(conn)
+        bonus = settings.get("quest_completion_bonus", 5)
+        streak = int(user_row["quest_streak"]) if "quest_streak" in user_row.keys() else 0
+        markup = build_main_menu_markup(conn, uid)
+
+    lines = [f"🌅 Today's Quest ({quest_date})"]
+    if streak > 0:
+        lines.append(f"🔥 Current streak: {streak} day{'s' if streak != 1 else ''}")
+    lines.append("")
+    for idx, it in enumerate(items, start=1):
+        lines.append(f"{idx}. [{it['category_name']}] {it['task_title']}")
+    lines.append("")
+    lines.append(
+        f"Submit a verification photo for each task before 6:00 AM Eastern tomorrow to earn +{bonus} bonus points!"
+    )
+    if client.configured and chat_id:
+        await client.send_text(chat_id, "\n".join(lines), reply_markup=markup)
+    return {"telegram_user_id": uid, "sent": True, "task_count": len(items), "quest_id": quest["id"]}
+
+
+async def dispatch_due_daily_quests(
+    client: TelegramClient, now_et: Optional[datetime] = None
+) -> list[dict[str, Any]]:
+    cur_et = now_et or now_eastern()
+    with get_db() as conn:
+        settings = get_settings(conn)
+        send_hour = settings.get("quest_send_hour_et", 6)
+        if cur_et.hour < send_hour:
+            return []
+        quest_date = today_eastern_str(cur_et)
+        users = conn.execute(
+            """
+            SELECT u.* FROM users u
+            WHERE u.quests_enabled = 1
+              AND NOT EXISTS (
+                  SELECT 1 FROM daily_quests dq
+                  WHERE dq.telegram_user_id = u.telegram_user_id AND dq.quest_date = ?
+              )
+            """,
+            (quest_date,),
+        ).fetchall()
+
+    results = []
+    for u in users:
+        try:
+            res = await send_quest_to_user(client, u, quest_date, force_reroll=False)
+            results.append(res)
+        except Exception as exc:
+            logger.error("Failed sending daily quest to user %s: %s", u["telegram_user_id"], exc)
+    return results
+
+
+async def dispatch_due_nudges(
+    client: TelegramClient, now_et: Optional[datetime] = None
+) -> list[str]:
+    cur_et = now_et or now_eastern()
+    with get_db() as conn:
+        settings = get_settings(conn)
+        if not settings.get("nudge_enabled", 1):
+            return []
+        nudge_hour = settings.get("nudge_hour_et", 18)
+        if cur_et.hour < nudge_hour:
+            return []
+        quest_date = today_eastern_str(cur_et)
+        nudge_text = get_text_setting(conn, "nudge_message").strip()
+        quests = conn.execute(
+            """
+            SELECT dq.id, dq.telegram_user_id, u.chat_id
+            FROM daily_quests dq
+            JOIN users u ON u.telegram_user_id = dq.telegram_user_id
+            WHERE dq.quest_date = ? AND dq.nudge_sent = 0 AND u.quests_enabled = 1
+            """,
+            (quest_date,),
+        ).fetchall()
+
+        to_send = []
+        for q in quests:
+            pending_count = conn.execute(
+                "SELECT COUNT(*) FROM daily_quest_items WHERE quest_id = ? AND status = 'pending'",
+                (q["id"],),
+            ).fetchone()[0]
+            conn.execute("UPDATE daily_quests SET nudge_sent = 1 WHERE id = ?", (q["id"],))
+            if pending_count > 0 and nudge_text:
+                msg = nudge_text.replace("{remaining}", str(pending_count))
+                markup = build_main_menu_markup(conn, str(q["telegram_user_id"]))
+                to_send.append((str(q["telegram_user_id"]), q["chat_id"], msg, markup))
+
+    sent_users = []
+    for uid, chat_id, msg, markup in to_send:
+        if client.configured and chat_id:
+            try:
+                await client.send_text(chat_id, msg, reply_markup=markup)
+                sent_users.append(uid)
+            except Exception as exc:
+                logger.error("Failed sending nudge to user %s: %s", uid, exc)
+    return sent_users
+
+
+async def quest_scheduler_loop(stop_event: asyncio.Event) -> None:
+    logger.info("Quest & nudge scheduler started (America/New_York).")
+    while not stop_event.is_set():
+        try:
+            await dispatch_due_daily_quests(tg_client)
+            await dispatch_due_nudges(tg_client)
+        except asyncio.CancelledError:
+            break
+        except Exception as exc:
+            logger.error("Quest scheduler error: %s", exc)
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=30.0)
+        except asyncio.TimeoutError:
+            pass
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     init_db()
     stop_event = asyncio.Event()
     poll_task = None
+    quest_task = None
     if not DISABLE_POLLING:
         poll_task = asyncio.create_task(poll_telegram_loop(stop_event))
+        quest_task = asyncio.create_task(quest_scheduler_loop(stop_event))
     try:
         yield
     finally:
         stop_event.set()
-        if poll_task:
-            poll_task.cancel()
-            try:
-                await poll_task
-            except asyncio.CancelledError:
-                pass
+        for t in (poll_task, quest_task):
+            if t:
+                t.cancel()
+                try:
+                    await t
+                except asyncio.CancelledError:
+                    pass
 
 
 init_db()
@@ -2063,6 +2637,10 @@ def api_list_users():
                 "photo_count": u["photo_count"],
                 "sent_today_count": u["sent_today_count"],
                 "current_choices": choice_titles,
+                "quests_enabled": bool(u["quests_enabled"]),
+                "quest_streak": int(u["quest_streak"]),
+                "best_quest_streak": int(u["best_quest_streak"]),
+                "last_completed_quest_date": u["last_completed_quest_date"],
                 "updated_at": u["updated_at"],
             }
         )
@@ -2134,6 +2712,8 @@ def api_list_submissions(limit: int = Query(40, ge=1, le=200)):
                 s.points_awarded,
                 s.pending_points,
                 s.status,
+                s.category_name,
+                s.task_title,
                 s.created_at,
                 COALESCE(u.display_name, s.telegram_user_id) AS display_name
             FROM submissions s
@@ -2152,6 +2732,8 @@ def api_list_submissions(limit: int = Query(40, ge=1, le=200)):
             "points_awarded": r["points_awarded"],
             "pending_points": r["pending_points"],
             "status": r["status"],
+            "category_name": r["category_name"] or "",
+            "task_title": r["task_title"] or "",
             "created_at": r["created_at"],
             "display_name": r["display_name"],
         }
@@ -2243,3 +2825,202 @@ def api_delete_praise(phrase_id: int):
             raise HTTPException(status_code=404, detail="Phrase not found")
         conn.execute("DELETE FROM praise_phrases WHERE id = ?", (phrase_id,))
     return {"deleted": phrase_id}
+
+
+class UserQuestToggle(BaseModel):
+    enabled: bool
+
+
+class QuestCategoryCreate(BaseModel):
+    name: str
+
+
+class QuestCategoryUpdate(BaseModel):
+    name: Optional[str] = None
+    active: Optional[bool] = None
+
+
+class QuestTaskCreate(BaseModel):
+    titles: str
+
+
+class QuestConfigUpdate(BaseModel):
+    quest_completion_bonus: int = 5
+    streak_3_bonus: int = 5
+    streak_7_bonus: int = 10
+    nudge_enabled: bool = True
+    nudge_hour_et: int = 18
+    nudge_message: str = ""
+
+
+class QuestSendNowRequest(BaseModel):
+    telegram_user_id: Optional[str] = None
+    force_reroll: bool = False
+
+
+@app.patch("/api/users/{telegram_user_id}/quests")
+def api_toggle_user_quests(telegram_user_id: str, req: UserQuestToggle):
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT telegram_user_id FROM users WHERE telegram_user_id = ?", (telegram_user_id,)
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="User not found")
+        conn.execute(
+            "UPDATE users SET quests_enabled = ?, updated_at = ? WHERE telegram_user_id = ?",
+            (1 if req.enabled else 0, utc_now_iso(), telegram_user_id),
+        )
+    return {"telegram_user_id": telegram_user_id, "quests_enabled": req.enabled}
+
+
+@app.get("/api/quest-categories")
+def api_list_quest_categories():
+    with get_db() as conn:
+        cats = conn.execute("SELECT * FROM quest_categories ORDER BY id ASC").fetchall()
+        tasks = conn.execute("SELECT * FROM quest_tasks ORDER BY id ASC").fetchall()
+    by_cat: dict[int, list[dict[str, Any]]] = {}
+    for t in tasks:
+        by_cat.setdefault(int(t["category_id"]), []).append(dict(t))
+    return [
+        {
+            "id": c["id"],
+            "name": c["name"],
+            "active": bool(c["active"]),
+            "created_at": c["created_at"],
+            "tasks": by_cat.get(int(c["id"]), []),
+        }
+        for c in cats
+    ]
+
+
+@app.post("/api/quest-categories")
+def api_create_quest_category(req: QuestCategoryCreate):
+    name = req.name.strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="Category name is required.")
+    now = utc_now_iso()
+    with get_db() as conn:
+        cur = conn.execute(
+            "INSERT INTO quest_categories (name, active, created_at) VALUES (?, 1, ?)",
+            (name, now),
+        )
+        cat_id = cur.lastrowid
+    return {"id": cat_id, "name": name, "active": True, "tasks": [], "created_at": now}
+
+
+@app.patch("/api/quest-categories/{category_id}")
+def api_update_quest_category(category_id: int, req: QuestCategoryUpdate):
+    with get_db() as conn:
+        row = conn.execute("SELECT * FROM quest_categories WHERE id = ?", (category_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Category not found")
+        new_name = req.name.strip() if req.name is not None else row["name"]
+        if not new_name:
+            raise HTTPException(status_code=400, detail="Category name cannot be empty.")
+        new_active = (1 if req.active else 0) if req.active is not None else row["active"]
+        conn.execute(
+            "UPDATE quest_categories SET name = ?, active = ? WHERE id = ?",
+            (new_name, new_active, category_id),
+        )
+    return {"id": category_id, "name": new_name, "active": bool(new_active)}
+
+
+@app.delete("/api/quest-categories/{category_id}")
+def api_delete_quest_category(category_id: int):
+    with get_db() as conn:
+        row = conn.execute("SELECT id FROM quest_categories WHERE id = ?", (category_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Category not found")
+        conn.execute("DELETE FROM quest_categories WHERE id = ?", (category_id,))
+    return {"deleted": category_id}
+
+
+@app.post("/api/quest-categories/{category_id}/tasks")
+def api_add_quest_tasks(category_id: int, req: QuestTaskCreate):
+    lines = [line.strip() for line in req.titles.splitlines() if line.strip()]
+    if not lines:
+        raise HTTPException(status_code=400, detail="Enter at least one task.")
+    now = utc_now_iso()
+    created = []
+    with get_db() as conn:
+        cat = conn.execute("SELECT id FROM quest_categories WHERE id = ?", (category_id,)).fetchone()
+        if not cat:
+            raise HTTPException(status_code=404, detail="Category not found")
+        for line in lines:
+            cur = conn.execute(
+                "INSERT INTO quest_tasks (category_id, title, active, created_at) VALUES (?, ?, 1, ?)",
+                (category_id, line, now),
+            )
+            created.append({"id": cur.lastrowid, "category_id": category_id, "title": line, "active": 1, "created_at": now})
+    return created
+
+
+@app.delete("/api/quest-tasks/{task_id}")
+def api_delete_quest_task(task_id: int):
+    with get_db() as conn:
+        row = conn.execute("SELECT id FROM quest_tasks WHERE id = ?", (task_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Task not found")
+        conn.execute("DELETE FROM quest_tasks WHERE id = ?", (task_id,))
+    return {"deleted": task_id}
+
+
+@app.get("/api/quests/config")
+def api_get_quest_config():
+    with get_db() as conn:
+        s = get_settings(conn)
+        return {
+            "quest_completion_bonus": s.get("quest_completion_bonus", 5),
+            "quest_send_hour_et": s.get("quest_send_hour_et", 6),
+            "streak_3_bonus": s.get("streak_3_bonus", 5),
+            "streak_7_bonus": s.get("streak_7_bonus", 10),
+            "nudge_enabled": bool(s.get("nudge_enabled", 1)),
+            "nudge_hour_et": s.get("nudge_hour_et", 18),
+            "nudge_message": get_text_setting(conn, "nudge_message"),
+        }
+
+
+@app.put("/api/quests/config")
+def api_update_quest_config(req: QuestConfigUpdate):
+    if (
+        req.quest_completion_bonus < 0
+        or req.streak_3_bonus < 0
+        or req.streak_7_bonus < 0
+        or not (0 <= req.nudge_hour_et <= 23)
+    ):
+        raise HTTPException(status_code=400, detail="Invalid quest or nudge settings.")
+    with get_db() as conn:
+        for key, val in [
+            ("quest_completion_bonus", str(req.quest_completion_bonus)),
+            ("streak_3_bonus", str(req.streak_3_bonus)),
+            ("streak_7_bonus", str(req.streak_7_bonus)),
+            ("nudge_enabled", "1" if req.nudge_enabled else "0"),
+            ("nudge_hour_et", str(req.nudge_hour_et)),
+            ("nudge_message", req.nudge_message.strip()),
+        ]:
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, val),
+            )
+    return api_get_quest_config()
+
+
+@app.post("/api/quests/send-now")
+async def api_send_quests_now(req: Optional[QuestSendNowRequest] = None):
+    quest_date = today_eastern_str()
+    target_uid = req.telegram_user_id if req else None
+    force_reroll = req.force_reroll if req else False
+    with get_db() as conn:
+        if target_uid:
+            users = conn.execute(
+                "SELECT * FROM users WHERE telegram_user_id = ?", (target_uid,)
+            ).fetchall()
+        else:
+            users = conn.execute(
+                "SELECT * FROM users WHERE quests_enabled = 1"
+            ).fetchall()
+    results = []
+    for u in users:
+        res = await send_quest_to_user(tg_client, u, quest_date, force_reroll=force_reroll)
+        results.append(res)
+    return {"quest_date": quest_date, "results": results}
