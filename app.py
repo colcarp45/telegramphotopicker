@@ -1,5 +1,7 @@
 import asyncio
+import base64
 import hashlib
+import time
 import hmac
 import json
 import logging
@@ -45,6 +47,9 @@ ALLOWED_UPLOADER_IDS = {
 }
 DISABLE_POLLING = os.getenv("DISABLE_POLLING", "0") == "1"
 WEB_PASSWORD = os.getenv("WEB_PASSWORD", "").strip()
+IGLOO_CLIENT_ID = (os.getenv("IGLOO_CLIENT_ID") or os.getenv("CLIENT_ID") or "").strip()
+IGLOO_CLIENT_SECRET = (os.getenv("IGLOO_CLIENT_SECRET") or os.getenv("CLIENT_SECRET") or "").strip()
+IGLOO_DEFAULT_DEVICE_ID = (os.getenv("IGLOO_DEVICE_ID") or os.getenv("DEVICE_ID") or "").strip()
 SESSION_COOKIE_NAME = "tpp_session"
 _SESSION_SECRET = (
     os.getenv("SESSION_SECRET", "").strip()
@@ -285,6 +290,17 @@ def init_db() -> None:
                 points_awarded INTEGER NOT NULL DEFAULT 0,
                 FOREIGN KEY (quest_id) REFERENCES daily_quests(id) ON DELETE CASCADE
             );
+
+            CREATE TABLE IF NOT EXISTS lockbox_requests (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                telegram_user_id TEXT NOT NULL,
+                device_id TEXT NOT NULL,
+                reason TEXT DEFAULT 'Direct request',
+                status TEXT NOT NULL DEFAULT 'pending',
+                pin_code TEXT DEFAULT '',
+                created_at TEXT NOT NULL,
+                resolved_at TEXT
+            );
             """
         )
 
@@ -296,6 +312,8 @@ def init_db() -> None:
             conn.execute("ALTER TABLE rewards ADD COLUMN times_redeemed INTEGER NOT NULL DEFAULT 0")
         if "rarity" not in reward_cols:
             conn.execute("ALTER TABLE rewards ADD COLUMN rarity TEXT NOT NULL DEFAULT 'basic'")
+        if "includes_lockbox_code" not in reward_cols:
+            conn.execute("ALTER TABLE rewards ADD COLUMN includes_lockbox_code INTEGER NOT NULL DEFAULT 0")
 
         photo_cols = {r[1] for r in conn.execute("PRAGMA table_info(photos)").fetchall()}
         if "uploader_user_id" not in photo_cols:
@@ -325,6 +343,8 @@ def init_db() -> None:
             conn.execute("ALTER TABLE users ADD COLUMN best_quest_streak INTEGER NOT NULL DEFAULT 0")
         if "last_completed_quest_date" not in user_cols:
             conn.execute("ALTER TABLE users ADD COLUMN last_completed_quest_date TEXT")
+        if "lockbox_device_id" not in user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN lockbox_device_id TEXT DEFAULT ''")
 
         for key, val in DEFAULT_SETTINGS.items():
             conn.execute(
@@ -760,6 +780,178 @@ class TelegramClient:
 tg_client = TelegramClient(TELEGRAM_BOT_TOKEN)
 
 
+class IglooHomeClient:
+    TOKEN_URL = "https://auth.igloohome.co/oauth2/token"
+    API_BASE = "https://api.igloohome.co/home"
+
+    def __init__(self, client_id: str, client_secret: str) -> None:
+        self.client_id = client_id
+        self.client_secret = client_secret
+        self._access_token: Optional[str] = None
+        self._token_expires_at: float = 0.0
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.client_id and self.client_secret)
+
+    async def _get_token(self) -> str:
+        if not self.configured:
+            raise RuntimeError("igloohome CLIENT_ID / CLIENT_SECRET not configured")
+        if self._access_token and time.time() < self._token_expires_at:
+            return self._access_token
+        creds = base64.b64encode(f"{self.client_id}:{self.client_secret}".encode("utf-8")).decode("ascii")
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await client.post(
+                self.TOKEN_URL,
+                headers={
+                    "Authorization": f"Basic {creds}",
+                    "Content-Type": "application/x-www-form-urlencoded",
+                },
+                data={"grant_type": "client_credentials"},
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+        token = payload.get("access_token")
+        if not token:
+            raise RuntimeError(f"igloohome token error: {payload}")
+        expires_in = int(payload.get("expires_in", 86400))
+        self._access_token = token
+        self._token_expires_at = time.time() + max(60, expires_in - 300)
+        return token
+
+    def _next_variance(self, device_id: str) -> int:
+        key = f"igloo_var:{device_id}"
+        with get_db() as conn:
+            row = conn.execute("SELECT value FROM bot_state WHERE key = ?", (key,)).fetchone()
+            cur = int(row["value"]) if row else 0
+            nxt = (cur % 5) + 1
+            conn.execute(
+                "INSERT INTO bot_state(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, str(nxt)),
+            )
+            return nxt
+
+    async def create_onetime_pin(
+        self, device_id: str, access_name: str = "Telegram User", now_et: Optional[datetime] = None
+    ) -> dict[str, str]:
+        token = await self._get_token()
+        ref = (now_et or now_eastern()).replace(minute=0, second=0, microsecond=0)
+        variance = self._next_variance(device_id)
+        safe_name = (access_name or "Telegram User").strip()[:40] or "Telegram User"
+
+        url = f"{self.API_BASE}/devices/{device_id}/algopin/onetime"
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            for offset_hours in (0, 1):
+                start_str = (ref + timedelta(hours=offset_hours)).isoformat(timespec="seconds")
+                resp = await client.post(
+                    url,
+                    headers=headers,
+                    json={"variance": variance, "startDate": start_str, "accessName": safe_name},
+                )
+                if resp.status_code == 400 and offset_hours == 0:
+                    logger.warning("igloohome rejected current hour startDate (%s), retrying +1h: %s", start_str, resp.text)
+                    continue
+                resp.raise_for_status()
+                data = resp.json()
+                pin = data.get("pin")
+                if not pin:
+                    raise RuntimeError(f"igloohome did not return a PIN: {data}")
+                return {
+                    "pin": str(pin),
+                    "pin_id": str(data.get("pinId", "")),
+                    "start_date": start_str,
+                }
+        raise RuntimeError("Failed to generate igloohome one-time PIN")
+
+
+igloo_client = IglooHomeClient(IGLOO_CLIENT_ID, IGLOO_CLIENT_SECRET)
+
+
+def is_lockbox_approval_hours(now_et: Optional[datetime] = None) -> bool:
+    cur = now_et or now_eastern()
+    return 9 <= cur.hour < 22
+
+
+async def review_lockbox_request(
+    req_id: int,
+    approve: bool,
+    client: TelegramClient,
+    igloo: Optional[IglooHomeClient] = None,
+) -> dict[str, Any]:
+    igloo_cli = igloo or igloo_client
+    with get_db() as conn:
+        req = conn.execute("SELECT * FROM lockbox_requests WHERE id = ?", (req_id,)).fetchone()
+        if not req:
+            raise HTTPException(status_code=404, detail="Lockbox request not found")
+        if req["status"] != "pending":
+            return {
+                "id": req_id,
+                "status": req["status"],
+                "already_reviewed": True,
+                "pin_code": req["pin_code"],
+            }
+        uid = str(req["telegram_user_id"])
+        device_id = req["device_id"]
+        user = conn.execute(
+            "SELECT chat_id, display_name FROM users WHERE telegram_user_id = ?", (uid,)
+        ).fetchone()
+        user_chat_id = user["chat_id"] if user else uid
+        user_name = user["display_name"] if user else uid
+
+    now = utc_now_iso()
+    if approve:
+        if not igloo_cli.configured:
+            raise HTTPException(status_code=500, detail="igloohome CLIENT_ID / CLIENT_SECRET not configured.")
+        try:
+            pin_info = await igloo_cli.create_onetime_pin(device_id, access_name=f"TG: {user_name}")
+        except Exception as exc:
+            logger.error("igloohome PIN generation failed for req %s: %s", req_id, exc)
+            raise HTTPException(status_code=502, detail=f"igloohome API error: {exc}")
+        pin_code = pin_info["pin"]
+        with get_db() as conn:
+            conn.execute(
+                "UPDATE lockbox_requests SET status = 'approved', pin_code = ?, resolved_at = ? WHERE id = ?",
+                (pin_code, now, req_id),
+            )
+            menu_markup = build_main_menu_markup(conn, uid)
+        user_msg = f"🔑 Your lockbox request was approved!\n\nOne-Time Access Code: {pin_code}\n(Valid for single use.)"
+        result = {
+            "id": req_id,
+            "status": "approved",
+            "already_reviewed": False,
+            "pin_code": pin_code,
+            "user_name": user_name,
+        }
+    else:
+        with get_db() as conn:
+            conn.execute(
+                "UPDATE lockbox_requests SET status = 'denied', resolved_at = ? WHERE id = ?",
+                (now, req_id),
+            )
+            menu_markup = build_main_menu_markup(conn, uid)
+        user_msg = "Your lockbox key request was denied this time."
+        result = {
+            "id": req_id,
+            "status": "denied",
+            "already_reviewed": False,
+            "pin_code": "",
+            "user_name": user_name,
+        }
+
+    if client.configured and user_chat_id:
+        try:
+            await client.send_text(user_chat_id, user_msg, reply_markup=menu_markup)
+        except Exception as exc:
+            logger.error("Failed notifying user %s about lockbox review: %s", uid, exc)
+
+    return result
+
+
 def build_main_menu_markup(
     conn: Optional[sqlite3.Connection] = None, user_id: Optional[str] = None
 ) -> dict[str, Any]:
@@ -784,6 +976,18 @@ def build_main_menu_markup(
             )
     rows.append([{"text": "Select a Reward (3 Random Choices)", "callback_data": "action:rewards"}])
     rows.append([{"text": "Points History", "callback_data": "action:history"}])
+    if user_id:
+        def _has_lockbox(c: sqlite3.Connection) -> bool:
+            u_row = c.execute(
+                "SELECT lockbox_device_id FROM users WHERE telegram_user_id = ?", (user_id,)
+            ).fetchone()
+            return bool(u_row and (u_row["lockbox_device_id"] or "").strip())
+        has_lb = _has_lockbox(conn) if conn is not None else False
+        if conn is None:
+            with get_db() as tmp_conn:
+                has_lb = _has_lockbox(tmp_conn)
+        if has_lb:
+            rows.append([{"text": "🔑 Request Lockbox Key", "callback_data": "action:request_lockbox"}])
     return {"inline_keyboard": rows}
 
 
@@ -1419,14 +1623,47 @@ async def handle_callback_query(
                 (now, user_id),
             )
 
+        lockbox_code_note = ""
+        admin_lockbox_note = ""
+        if reward["includes_lockbox_code"]:
+            with get_db() as conn:
+                u_lb = conn.execute(
+                    "SELECT lockbox_device_id FROM users WHERE telegram_user_id = ?", (user_id,)
+                ).fetchone()
+                dev_id = (u_lb["lockbox_device_id"] if u_lb else "") or ""
+            if dev_id and igloo_client.configured:
+                try:
+                    pin_info = await igloo_client.create_onetime_pin(dev_id, access_name=f"Reward: {reward['title']}")
+                    pin_code = pin_info["pin"]
+                    with get_db() as conn:
+                        conn.execute(
+                            """
+                            INSERT INTO lockbox_requests (telegram_user_id, device_id, reason, status, pin_code, created_at, resolved_at)
+                            VALUES (?, ?, ?, 'reward_issued', ?, ?, ?)
+                            """,
+                            (user_id, dev_id, f"Reward: {reward['title']}", pin_code, now, now),
+                        )
+                    lockbox_code_note = f"\n\n🔑 One-Time Lockbox Access Code: {pin_code}\n(Valid for single use.)"
+                    admin_lockbox_note = f"\n🔑 Lockbox Code Issued: {pin_code} (Device: {dev_id})"
+                except Exception as exc:
+                    logger.error("Failed generating reward lockbox code for user %s: %s", user_id, exc)
+                    lockbox_code_note = "\n\n(Could not auto-generate your lockbox code right now — the admin has been notified.)"
+                    admin_lockbox_note = f"\n⚠️ Lockbox code generation failed: {exc}"
+            else:
+                admin_lockbox_note = "\n(Reward includes lockbox code, but no device ID is assigned to this user.)"
+
+        with get_db() as conn:
+            menu_markup = build_main_menu_markup(conn, user_id)
+
         await client.answer_callback_query(cb_id, text=f"Selected: {reward['title']}!")
         await client.send_text(
             chat_id,
             f"Reward selected: {reward['title']} (-{cost} pts)\n"
             f"Remaining balance: {new_balance} pts\n"
-            f"(Next time this reward appears, its cost will be {next_cost} pts.)\n\n"
+            f"(Next time this reward appears, its cost will be {next_cost} pts.)"
+            f"{lockbox_code_note}\n\n"
             f"I've notified the admin!",
-            reply_markup=build_main_menu_markup(),
+            reply_markup=menu_markup,
         )
 
         # Notify admin about the selected reward
@@ -1438,11 +1675,126 @@ async def handle_callback_query(
                 f"Reward: {reward['title']} ({cost} pts)\n"
                 f"New Reward Cost: {next_cost} pts (+{cost_inc})\n"
                 f"Remaining Balance: {new_balance} pts"
+                f"{admin_lockbox_note}"
             )
             try:
                 await client.send_text(ADMIN_CHAT_ID, admin_prompt)
             except Exception as exc:
                 logger.error("Failed to notify ADMIN_CHAT_ID on reward redemption: %s", exc)
+        return
+
+    if data == "action:request_lockbox":
+        with get_db() as conn:
+            u_lb = conn.execute(
+                "SELECT lockbox_device_id FROM users WHERE telegram_user_id = ?", (user_id,)
+            ).fetchone()
+            dev_id = (u_lb["lockbox_device_id"] if u_lb else "") or ""
+            menu_markup = build_main_menu_markup(conn, user_id)
+        if not dev_id:
+            await client.answer_callback_query(cb_id, text="No lockbox is assigned to your account.", show_alert=True)
+            return
+        if not igloo_client.configured:
+            await client.answer_callback_query(cb_id, text="Lockbox API is not configured yet.", show_alert=True)
+            return
+
+        now = utc_now_iso()
+        if is_lockbox_approval_hours():
+            with get_db() as conn:
+                cur = conn.execute(
+                    """
+                    INSERT INTO lockbox_requests (telegram_user_id, device_id, reason, status, pin_code, created_at)
+                    VALUES (?, ?, 'Direct request (9AM-10PM ET)', 'pending', '', ?)
+                    """,
+                    (user_id, dev_id, now),
+                )
+                req_id = cur.lastrowid
+            await client.answer_callback_query(cb_id, text="Request sent to admin!")
+            await client.send_text(
+                chat_id,
+                "🔑 Your lockbox key request has been sent to the admin for approval!",
+                reply_markup=menu_markup,
+            )
+            if ADMIN_CHAT_ID:
+                handle = f" (@{username})" if username else ""
+                markup = {
+                    "inline_keyboard": [
+                        [
+                            {"text": "Approve (Send Code)", "callback_data": f"approve_lock:{req_id}"},
+                            {"text": "Deny", "callback_data": f"deny_lock:{req_id}"},
+                        ]
+                    ]
+                }
+                try:
+                    await client.send_text(
+                        ADMIN_CHAT_ID,
+                        f"🔑 Lockbox Key Request from {full_name}{handle}\nDevice: {dev_id}\nApprove to generate & send a one-time code:",
+                        reply_markup=markup,
+                    )
+                except Exception as exc:
+                    logger.error("Failed notifying admin about lockbox request: %s", exc)
+            return
+        else:
+            try:
+                pin_info = await igloo_client.create_onetime_pin(dev_id, access_name=f"Auto: {full_name}")
+                pin_code = pin_info["pin"]
+            except Exception as exc:
+                logger.error("After-hours lockbox PIN error for user %s: %s", user_id, exc)
+                await client.answer_callback_query(cb_id, text="Could not generate lockbox code.", show_alert=True)
+                await client.send_text(chat_id, "Sorry, I couldn't generate a lockbox code right now. Please try again or contact the admin.")
+                return
+            with get_db() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO lockbox_requests (telegram_user_id, device_id, reason, status, pin_code, created_at, resolved_at)
+                    VALUES (?, ?, 'Auto-issued (after hours)', 'auto_approved', ?, ?, ?)
+                    """,
+                    (user_id, dev_id, pin_code, now, now),
+                )
+            await client.answer_callback_query(cb_id, text="Lockbox code generated!")
+            await client.send_text(
+                chat_id,
+                f"🔑 Your one-time lockbox access code is: {pin_code}\n(Valid for single use.)",
+                reply_markup=menu_markup,
+            )
+            if ADMIN_CHAT_ID:
+                handle = f" (@{username})" if username else ""
+                try:
+                    await client.send_text(
+                        ADMIN_CHAT_ID,
+                        f"🔑 Auto-issued after-hours lockbox code to {full_name}{handle}\nDevice: {dev_id}\nCode: {pin_code}",
+                    )
+                except Exception as exc:
+                    logger.error("Failed notifying admin about auto lockbox code: %s", exc)
+            return
+
+    if data.startswith("approve_lock:") or data.startswith("deny_lock:"):
+        is_admin = not ADMIN_CHAT_ID or str(chat_id) == ADMIN_CHAT_ID or user_id == ADMIN_CHAT_ID
+        if not is_admin:
+            await client.answer_callback_query(cb_id, text="Only the admin can approve or deny lockbox requests.", show_alert=True)
+            return
+        approve = data.startswith("approve_lock:")
+        try:
+            req_id = int(data.split(":", 1)[1])
+        except ValueError:
+            await client.answer_callback_query(cb_id, text="Invalid lockbox request.", show_alert=True)
+            return
+        try:
+            res = await review_lockbox_request(req_id, approve=approve, client=client)
+        except HTTPException as exc:
+            await client.answer_callback_query(cb_id, text=str(exc.detail)[:180], show_alert=True)
+            return
+        if res["already_reviewed"]:
+            await client.answer_callback_query(cb_id, text=f"Already {res['status']}.", show_alert=True)
+            return
+        if approve:
+            await client.answer_callback_query(cb_id, text=f"Approved! Sent code {res['pin_code']}.")
+            await client.send_text(
+                chat_id,
+                f"🔑 Approved {res['user_name']}'s lockbox request — sent one-time code: {res['pin_code']}",
+            )
+        else:
+            await client.answer_callback_query(cb_id, text="Denied lockbox request.")
+            await client.send_text(chat_id, f"Denied {res['user_name']}'s lockbox request.")
         return
 
     if data.startswith("approve_sub:") or data.startswith("reject_sub:"):
@@ -2077,6 +2429,7 @@ class RewardCreate(BaseModel):
     description: str = ""
     cost: int = 10
     rarity: Literal["basic", "uncommon", "rare"] = "basic"
+    includes_lockbox_code: bool = False
 
 
 class SettingsUpdate(BaseModel):
@@ -2462,8 +2815,8 @@ def api_create_reward(req: RewardCreate):
         raise HTTPException(status_code=400, detail="Cost must be 0 or greater.")
     with get_db() as conn:
         cur = conn.execute(
-            "INSERT INTO rewards (title, description, cost, base_cost, times_redeemed, rarity, active, created_at) VALUES (?, ?, ?, ?, 0, ?, 1, ?)",
-            (title, req.description.strip(), req.cost, req.cost, normalize_rarity(req.rarity), utc_now_iso()),
+            "INSERT INTO rewards (title, description, cost, base_cost, times_redeemed, rarity, includes_lockbox_code, active, created_at) VALUES (?, ?, ?, ?, 0, ?, ?, 1, ?)",
+            (title, req.description.strip(), req.cost, req.cost, normalize_rarity(req.rarity), 1 if req.includes_lockbox_code else 0, utc_now_iso()),
         )
         row = conn.execute("SELECT * FROM rewards WHERE id = ?", (cur.lastrowid,)).fetchone()
     return dict(row)
@@ -2641,6 +2994,7 @@ def api_list_users():
                 "quest_streak": int(u["quest_streak"]),
                 "best_quest_streak": int(u["best_quest_streak"]),
                 "last_completed_quest_date": u["last_completed_quest_date"],
+                "lockbox_device_id": u["lockbox_device_id"] or "",
                 "updated_at": u["updated_at"],
             }
         )
@@ -3024,3 +3378,71 @@ async def api_send_quests_now(req: Optional[QuestSendNowRequest] = None):
         res = await send_quest_to_user(tg_client, u, quest_date, force_reroll=force_reroll)
         results.append(res)
     return {"quest_date": quest_date, "results": results}
+
+
+class UserLockboxUpdate(BaseModel):
+    device_id: str = ""
+
+
+@app.get("/api/lockbox/info")
+def api_lockbox_info():
+    return {
+        "configured": igloo_client.configured,
+        "default_device_id": IGLOO_DEFAULT_DEVICE_ID,
+        "approval_hours_active": is_lockbox_approval_hours(),
+    }
+
+
+@app.patch("/api/users/{telegram_user_id}/lockbox")
+def api_set_user_lockbox(telegram_user_id: str, req: UserLockboxUpdate):
+    dev_id = req.device_id.strip()
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT telegram_user_id FROM users WHERE telegram_user_id = ?", (telegram_user_id,)
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="User not found")
+        conn.execute(
+            "UPDATE users SET lockbox_device_id = ?, updated_at = ? WHERE telegram_user_id = ?",
+            (dev_id, utc_now_iso(), telegram_user_id),
+        )
+    return {"telegram_user_id": telegram_user_id, "lockbox_device_id": dev_id}
+
+
+@app.patch("/api/rewards/{reward_id}/lockbox")
+def api_toggle_reward_lockbox(reward_id: int):
+    with get_db() as conn:
+        row = conn.execute("SELECT includes_lockbox_code FROM rewards WHERE id = ?", (reward_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Reward not found")
+        new_val = 0 if row["includes_lockbox_code"] else 1
+        conn.execute("UPDATE rewards SET includes_lockbox_code = ? WHERE id = ?", (new_val, reward_id))
+    return {"id": reward_id, "includes_lockbox_code": bool(new_val)}
+
+
+@app.get("/api/lockbox/requests")
+def api_list_lockbox_requests(limit: int = Query(30, ge=1, le=200)):
+    with get_db() as conn:
+        rows = conn.execute(
+            """
+            SELECT
+                lr.*,
+                COALESCE(u.display_name, lr.telegram_user_id) AS display_name
+            FROM lockbox_requests lr
+            LEFT JOIN users u ON u.telegram_user_id = lr.telegram_user_id
+            ORDER BY CASE WHEN lr.status = 'pending' THEN 0 ELSE 1 END ASC, lr.id DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+@app.post("/api/lockbox/requests/{req_id}/approve")
+async def api_approve_lockbox_request(req_id: int):
+    return await review_lockbox_request(req_id, approve=True, client=tg_client)
+
+
+@app.post("/api/lockbox/requests/{req_id}/deny")
+async def api_deny_lockbox_request(req_id: int):
+    return await review_lockbox_request(req_id, approve=False, client=tg_client)
