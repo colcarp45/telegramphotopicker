@@ -554,6 +554,10 @@
               <label for="rewardDescInput">Optional Description</label>
               <input type="text" id="rewardDescInput" placeholder="Short details shown in Telegram" />
             </div>
+            <label style="display:flex; align-items:center; gap:6px; font-size:12.5px; cursor:pointer; padding-bottom:6px;">
+              <input type="checkbox" id="rewardLockboxCheckbox" style="width:auto;" />
+              🔑 Includes Lockbox Code
+            </label>
             <button class="btn primary" id="addRewardBtn">Add Reward</button>
           </div>
           <div class="last-sent">Tip: You can also add rewards directly in Telegram with <code>/addreward 20 uncommon Coffee Treat</code>.</div>
@@ -603,6 +607,12 @@
             <button class="btn primary" id="addPraiseBtn">Add Phrases</button>
           </div>
           <div class="list-stack" id="praiseList"></div>
+        </div>
+
+        <div class="box">
+          <h2>🔑 Lockbox Key Requests</h2>
+          <div class="last-sent" id="lockboxStatusSubtitle" style="margin-bottom:10px;">Requests between 9:00 AM and 10:00 PM Eastern require your approval; outside those hours, codes are sent automatically.</div>
+          <div class="list-stack" id="lockboxRequestsList"></div>
         </div>
       </div>
     </section>
@@ -945,13 +955,15 @@
       const rewardsUrl = priceUserId
         ? `/api/rewards?user_id=${encodeURIComponent(priceUserId)}`
         : "/api/rewards";
-      const [settingsRes, rewardsRes, usersRes, redemptionsRes, subsRes, praiseRes] = await Promise.all([
+      const [settingsRes, rewardsRes, usersRes, redemptionsRes, subsRes, praiseRes, lbInfoRes, lbReqsRes] = await Promise.all([
         fetch("/api/settings"),
         fetch(rewardsUrl),
         fetch("/api/users"),
         fetch("/api/redemptions"),
         fetch("/api/submissions"),
         fetch("/api/praise"),
+        fetch("/api/lockbox/info"),
+        fetch("/api/lockbox/requests"),
       ]);
       const settings = await settingsRes.json();
       const rewards = await rewardsRes.json();
@@ -959,6 +971,9 @@
       const redemptions = await redemptionsRes.json();
       const submissions = await subsRes.json();
       const praises = await praiseRes.json();
+      const lbInfo = await lbInfoRes.json();
+      const lbReqs = await lbReqsRes.json();
+      window._defaultLockboxDeviceId = lbInfo.default_device_id || "";
 
       // Keep pricing user dropdown synced with users list
       const prevSelected = els.rewardPriceUserSelect.value;
@@ -985,7 +1000,7 @@
         <div class="list-item ${r.active ? "" : "inactive"}">
           <div>
             <span class="tag rarity-${escapeHtml(r.rarity || 'basic')}">${escapeHtml((r.rarity || 'basic').toUpperCase())}</span>
-            <strong>${escapeHtml(r.title)}</strong> <span class="tag never">${r.cost} pts</span>
+            <strong>${escapeHtml(r.title)}</strong> <span class="tag never">${r.cost} pts</span>${r.includes_lockbox_code ? ` <span class="tag verify">🔑 Lockbox Code</span>` : ""}
             <div class="last-sent">Started at ${r.base_cost ?? r.cost} pts • Selected ${r.times_redeemed ?? 0}x${r.description ? " • " + escapeHtml(r.description) : ""}</div>
           </div>
           <div class="item-actions">
@@ -994,6 +1009,7 @@
               <option value="uncommon" ${r.rarity === 'uncommon' ? 'selected' : ''}>Uncommon</option>
               <option value="rare" ${r.rarity === 'rare' ? 'selected' : ''}>Rare</option>
             </select>
+            <button class="btn sm ${r.includes_lockbox_code ? "primary" : ""}" onclick="toggleRewardLockbox(${r.id})" title="Send a one-time lockbox code when redeemed">🔑</button>
             <button class="btn sm" onclick="editRewardDetails(${r.id}, decodeURIComponent('${encodeURIComponent(r.title)}'), decodeURIComponent('${encodeURIComponent(r.description || "")}'))">Edit</button>
             <button class="btn sm" onclick="editRewardCost(${r.id}, ${r.cost})">Edit Price</button>
             ${(r.cost !== (r.base_cost ?? r.cost)) ? `<button class="btn sm" onclick="resetRewardCost(${r.id})">Reset</button>` : ""}
@@ -1008,10 +1024,11 @@
           <div>
             <strong>${escapeHtml(u.display_name)}</strong>${u.username ? ` <span class="last-sent">@${escapeHtml(u.username)}</span>` : ""}
             ${u.quest_streak > 0 ? `<span class="tag today" style="margin-left:6px;">🔥 ${u.quest_streak}d streak</span>` : ""}
-            <div class="last-sent">Current 3 choices: ${u.current_choices.length ? escapeHtml(u.current_choices.join(", ")) : "Not rolled yet"}</div>
+            <div class="last-sent">Current 3 choices: ${u.current_choices.length ? escapeHtml(u.current_choices.join(", ")) : "Not rolled yet"}${u.lockbox_device_id ? ` • 🔑 Lockbox: <code>${escapeHtml(u.lockbox_device_id)}</code>` : ""}</div>
           </div>
           <div class="item-actions">
             <span class="tag today">${u.points} pts</span>
+            <button class="btn sm ${u.lockbox_device_id ? "primary" : ""}" onclick="setUserLockbox('${escapeHtml(u.telegram_user_id)}', decodeURIComponent('${encodeURIComponent(u.lockbox_device_id || "")}'))">🔑 Lockbox</button>
             <button class="btn sm" onclick="adjustPoints('${escapeHtml(u.telegram_user_id)}', 1)">+1</button>
             <button class="btn sm" onclick="adjustPoints('${escapeHtml(u.telegram_user_id)}', -1)">-1</button>
           </div>
@@ -1038,6 +1055,31 @@
           </div>
         </div>
       `).join("") : `<div class="last-sent">No praise phrases yet. Add one or more above!</div>`;
+
+      const lbEl = document.getElementById("lockboxRequestsList");
+      if (lbEl) {
+        lbEl.innerHTML = lbReqs.length ? lbReqs.map(lr => {
+          const isPending = lr.status === "pending";
+          const tagCls = isPending ? "rarity-rare" : (lr.status === "denied" ? "past" : "today");
+          const labelMap = { pending: "Pending Approval", approved: "Approved", auto_approved: "Auto-Issued", reward_issued: "Reward Code", denied: "Denied" };
+          return `
+            <div class="list-item ${lr.status === "denied" ? "inactive" : ""}">
+              <div>
+                <strong>${escapeHtml(lr.display_name)}</strong>
+                <span class="tag ${tagCls}">${labelMap[lr.status] || escapeHtml(lr.status)}</span>
+                ${lr.pin_code ? `<span class="tag verify">Code: ${escapeHtml(lr.pin_code)}</span>` : ""}
+                <div class="last-sent">${escapeHtml(lr.reason || "")} • Device: <code>${escapeHtml(lr.device_id)}</code> • ${formatDateTime(lr.created_at)}</div>
+              </div>
+              ${isPending ? `
+                <div class="item-actions">
+                  <button class="btn sm primary" onclick="reviewLockboxRequest(${lr.id}, true)">Approve (Send Code)</button>
+                  <button class="btn sm danger" onclick="reviewLockboxRequest(${lr.id}, false)">Deny</button>
+                </div>
+              ` : ""}
+            </div>
+          `;
+        }).join("") : `<div class="last-sent">No lockbox key requests yet.</div>`;
+      }
 
       els.submissionsList.innerHTML = submissions.length ? submissions.map(s => {
         const isPending = s.status === "pending";
@@ -1232,11 +1274,13 @@
           description: els.rewardDescInput.value.trim(),
           cost: Number(els.rewardCostInput.value),
           rarity: els.rewardRarityInput.value,
+          includes_lockbox_code: document.getElementById("rewardLockboxCheckbox").checked,
         }),
       });
       if (res.ok) {
         els.rewardTitleInput.value = "";
         els.rewardDescInput.value = "";
+        document.getElementById("rewardLockboxCheckbox").checked = false;
         await loadRewardsDashboard();
         showToast("Reward added");
       }
@@ -1547,6 +1591,43 @@
       await fetch(`/api/quest-tasks/${taskId}`, { method: "DELETE" });
       await loadQuestsDashboard();
       showToast("Task removed");
+    };
+
+
+    window.setUserLockbox = async (uid, currentDeviceId) => {
+      const suggestion = currentDeviceId || window._defaultLockboxDeviceId || "";
+      const val = prompt("Enter igloohome Device ID for this user (leave blank to remove lockbox access):", suggestion);
+      if (val === null) return;
+      const res = await fetch(`/api/users/${encodeURIComponent(uid)}/lockbox`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ device_id: val.trim() }),
+      });
+      if (res.ok) {
+        await loadRewardsDashboard();
+        showToast(val.trim() ? "Lockbox device assigned to user" : "Lockbox removed from user");
+      }
+    };
+
+    window.toggleRewardLockbox = async (id) => {
+      const res = await fetch(`/api/rewards/${id}/lockbox`, { method: "PATCH" });
+      if (res.ok) {
+        await loadRewardsDashboard();
+        showToast("Updated reward lockbox setting");
+      }
+    };
+
+    window.reviewLockboxRequest = async (id, approve) => {
+      const action = approve ? "approve" : "deny";
+      const res = await fetch(`/api/lockbox/requests/${id}/${action}`, { method: "POST" });
+      if (res.ok) {
+        const data = await res.json();
+        await loadRewardsDashboard();
+        showToast(approve ? `Approved! Sent code: ${data.pin_code}` : "Lockbox request denied");
+      } else {
+        const err = await res.json();
+        showToast(err.detail || "Could not process lockbox request");
+      }
     };
 
   </script>
