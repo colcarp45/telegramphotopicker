@@ -428,6 +428,7 @@
       <div class="tabs">
         <button class="tab-btn active" data-tab="galleryView">Photo Gallery</button>
         <button class="tab-btn" data-tab="rewardsView">Points & Rewards</button>
+        <button class="tab-btn" data-tab="questsView">Quests & Tasks</button>
       </div>
     </div>
   </header>
@@ -592,7 +593,7 @@
       <div class="panel-grid">
         <div class="box">
           <h2>Verification Praise Phrases</h2>
-          <div class="last-sent" style="margin-bottom:10px;">When a user submits a verification picture, the bot picks one random phrase from this list to include in its reply. Enter one phrase per line to add multiple at once.</div>
+          <div class="last-sent" style="margin-bottom:10px;">Whenever you approve a clothing verification or quest task photo, the bot picks one random phrase from this list to include in its reply. Enter one phrase per line to add multiple at once.</div>
           <div class="form-row">
             <div class="field">
               <textarea id="praiseInput" rows="3" placeholder="Type one praise phrase per line..." style="width:100%; padding:8px 12px; border-radius:10px; border:1px solid var(--border); font-family:inherit; font-size:13px; resize:vertical;"></textarea>
@@ -603,6 +604,75 @@
           </div>
           <div class="list-stack" id="praiseList"></div>
         </div>
+      </div>
+    </section>
+
+    <!-- Quests & Tasks Tab -->
+    <section id="questsView" class="view-panel">
+      <div class="panel-grid">
+        <div class="box">
+          <h2>Daily Quest & Smart Nudge Settings</h2>
+          <div class="last-sent" style="margin-bottom:12px;">
+            Enabled users automatically receive a randomized 3–5 task quest (one per category) at <strong>6:00 AM Eastern</strong> every morning. If they upload all tasks before 6:00 AM the next day, they earn the completion bonus even if you approve the final task after 6:00 AM.
+          </div>
+          <div class="form-row">
+            <div class="field">
+              <label for="qCompBonus">All-Tasks 24h Bonus (+pts)</label>
+              <input type="number" id="qCompBonus" min="0" value="5" />
+            </div>
+            <div class="field">
+              <label for="qStreak3Bonus">3-Day Streak Bonus (+pts)</label>
+              <input type="number" id="qStreak3Bonus" min="0" value="5" />
+            </div>
+            <div class="field">
+              <label for="qStreak7Bonus">7-Day Streak Bonus (+pts)</label>
+              <input type="number" id="qStreak7Bonus" min="0" value="10" />
+            </div>
+          </div>
+          <div class="form-row" style="margin-top:8px;">
+            <div class="field">
+              <label style="display:flex; align-items:center; gap:6px; cursor:pointer; margin-top:20px;">
+                <input type="checkbox" id="qNudgeEnabled" checked style="width:auto;" />
+                Enable Smart Evening Nudge (only if tasks remain)
+              </label>
+            </div>
+            <div class="field" style="max-width:180px;">
+              <label for="qNudgeHour">Nudge Hour (Eastern, 0–23)</label>
+              <input type="number" id="qNudgeHour" min="0" max="23" value="18" />
+            </div>
+          </div>
+          <div class="form-row" style="margin-top:8px;">
+            <div class="field">
+              <label for="qNudgeMessage">Custom Smart Nudge Message (optional: use {remaining} for task count)</label>
+              <textarea id="qNudgeMessage" rows="3" style="width:100%; padding:8px 12px; border-radius:10px; border:1px solid var(--border); font-family:inherit; font-size:13px; resize:vertical;"></textarea>
+            </div>
+          </div>
+          <div style="display:flex; gap:10px; flex-wrap:wrap; margin-top:10px;">
+            <button class="btn primary" id="saveQuestConfigBtn">Save Quest Settings</button>
+            <button class="btn" id="sendAllQuestsBtn">Send Today's Quests Now</button>
+          </div>
+        </div>
+
+        <div class="box">
+          <h2>Users: Quest Toggle & Streaks</h2>
+          <div class="last-sent" style="margin-bottom:10px;">Enable daily quests per user and track their completion streaks.</div>
+          <div class="list-stack" id="questUsersList"></div>
+        </div>
+      </div>
+
+      <div class="box" style="margin-top:16px;">
+        <h2>Task Categories & Tasks</h2>
+        <div class="last-sent" style="margin-bottom:12px;">
+          Create categories (their exact names appear on the bot's <strong>Verify &lt;Category&gt;</strong> buttons) and add tasks inside each category. Each morning, the bot randomly picks 3–5 categories and 1 random task from each.
+        </div>
+        <div class="form-row" style="margin-bottom:16px;">
+          <div class="field">
+            <label for="newCategoryName">New Category Name</label>
+            <input type="text" id="newCategoryName" placeholder="e.g., Fitness, Skincare, Reading, Hydration..." />
+          </div>
+          <button class="btn primary" id="addCategoryBtn" style="align-self:flex-end;">+ Add Category</button>
+        </div>
+        <div class="list-stack" id="questCategoriesList"></div>
       </div>
     </section>
   </main>
@@ -716,6 +786,8 @@
         document.getElementById(btn.dataset.tab).classList.add("active");
         if (btn.dataset.tab === "rewardsView") {
           loadRewardsDashboard();
+        } else if (btn.dataset.tab === "questsView") {
+          loadQuestsDashboard();
         }
       });
     });
@@ -935,6 +1007,7 @@
         <div class="list-item">
           <div>
             <strong>${escapeHtml(u.display_name)}</strong>${u.username ? ` <span class="last-sent">@${escapeHtml(u.username)}</span>` : ""}
+            ${u.quest_streak > 0 ? `<span class="tag today" style="margin-left:6px;">🔥 ${u.quest_streak}d streak</span>` : ""}
             <div class="last-sent">Current 3 choices: ${u.current_choices.length ? escapeHtml(u.current_choices.join(", ")) : "Not rolled yet"}</div>
           </div>
           <div class="item-actions">
@@ -969,27 +1042,37 @@
       els.submissionsList.innerHTML = submissions.length ? submissions.map(s => {
         const isPending = s.status === "pending";
         const isRejected = s.status === "rejected";
+        const isQuestTask = s.submission_type === "quest_task";
+        const typeLabel = isQuestTask
+          ? (s.category_name || "Quest Task")
+          : (s.submission_type === "verification" ? "Verify clothing" : s.submission_type);
         const statusTag = isPending
           ? `<span class="tag rarity-rare">Pending</span>`
           : isRejected
             ? `<span class="tag past">Rejected</span>`
             : `<span class="tag today">Approved (+${s.points_awarded} pts)</span>`;
-        const actionsHtml = isPending ? `
+        const actionsHtml = isPending ? (isQuestTask ? `
           <div class="item-actions">
             <button class="btn sm primary" onclick="reviewSubmission(${s.id}, true, 1)">+1</button>
             <button class="btn sm primary" onclick="reviewSubmission(${s.id}, true, 2)">+2</button>
             <button class="btn sm primary" onclick="reviewSubmission(${s.id}, true, 3)">+3</button>
             <button class="btn sm danger" onclick="reviewSubmission(${s.id}, false)">Reject</button>
           </div>
-        ` : "";
+        ` : `
+          <div class="item-actions">
+            <button class="btn sm primary" onclick="reviewSubmission(${s.id}, true, ${s.pending_points || 1})">Approve (+${s.pending_points || 1})</button>
+            <button class="btn sm danger" onclick="reviewSubmission(${s.id}, false)">Reject</button>
+          </div>
+        `) : "";
         return `
         <div class="list-item ${isRejected ? "inactive" : ""}">
           <div style="display:flex; gap:10px; align-items:center;">
             <img src="${s.url}" alt="" />
             <div>
               <strong>${escapeHtml(s.display_name)}</strong>
-              <span class="tag ${s.submission_type === "verification" ? "verify" : "never"}">${escapeHtml(s.submission_type)}</span>
+              <span class="tag ${isQuestTask ? "rarity-uncommon" : (s.submission_type === "verification" ? "verify" : "never")}">${escapeHtml(typeLabel)}</span>
               ${statusTag}
+              ${isQuestTask && s.task_title ? `<div style="font-size:13px; margin-top:2px;">${escapeHtml(s.task_title)}</div>` : ""}
               <div class="last-sent">${formatDateTime(s.created_at)}${s.caption ? " • " + escapeHtml(s.caption) : ""}</div>
             </div>
           </div>
@@ -1293,6 +1376,179 @@
         loadGalleryUsers().then(loadPhotos);
       }
     }, 15000);
+
+    async function loadQuestsDashboard() {
+      const [cfgRes, catsRes, usersRes] = await Promise.all([
+        fetch("/api/quests/config"),
+        fetch("/api/quest-categories"),
+        fetch("/api/users"),
+      ]);
+      const cfg = await cfgRes.json();
+      const cats = await catsRes.json();
+      const users = await usersRes.json();
+
+      document.getElementById("qCompBonus").value = cfg.quest_completion_bonus;
+      document.getElementById("qStreak3Bonus").value = cfg.streak_3_bonus;
+      document.getElementById("qStreak7Bonus").value = cfg.streak_7_bonus;
+      document.getElementById("qNudgeEnabled").checked = !!cfg.nudge_enabled;
+      document.getElementById("qNudgeHour").value = cfg.nudge_hour_et;
+      document.getElementById("qNudgeMessage").value = cfg.nudge_message || "";
+
+      const quList = document.getElementById("questUsersList");
+      quList.innerHTML = users.length ? users.map(u => `
+        <div class="list-item">
+          <div>
+            <strong>${escapeHtml(u.display_name)}</strong>
+            ${u.quest_streak > 0 ? `<span class="tag today" style="margin-left:6px;">🔥 ${u.quest_streak} day${u.quest_streak === 1 ? "" : "s"}</span>` : ""}
+            <div class="last-sent">Best streak: ${u.best_quest_streak || 0} days • Quests: ${u.quests_enabled ? "Enabled (6 AM ET)" : "Disabled"}</div>
+          </div>
+          <div class="item-actions">
+            <button class="btn sm ${u.quests_enabled ? "primary" : ""}" onclick="toggleUserQuests('${escapeHtml(u.telegram_user_id)}', ${!u.quests_enabled})">
+              ${u.quests_enabled ? "Quests: ON" : "Quests: OFF"}
+            </button>
+            <button class="btn sm" onclick="sendQuestNow('${escapeHtml(u.telegram_user_id)}', true)">Send Quest</button>
+          </div>
+        </div>
+      `).join("") : `<div class="last-sent">No Telegram users yet.</div>`;
+
+      const catList = document.getElementById("questCategoriesList");
+      catList.innerHTML = cats.length ? cats.map(c => `
+        <div class="list-item" style="flex-direction:column; align-items:stretch; gap:10px;">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+            <div>
+              <strong style="font-size:15px;">${escapeHtml(c.name)}</strong>
+              <span class="tag ${c.active ? "today" : "past"}" style="margin-left:6px;">${c.tasks.length} task${c.tasks.length === 1 ? "" : "s"}</span>
+            </div>
+            <div class="item-actions">
+              <button class="btn sm" onclick="renameCategory(${c.id}, decodeURIComponent('${encodeURIComponent(c.name)}'))">Rename</button>
+              <button class="btn sm danger" onclick="deleteCategory(${c.id})">Delete Category</button>
+            </div>
+          </div>
+          <div style="display:flex; flex-direction:column; gap:6px; padding-left:6px;">
+            ${c.tasks.length ? c.tasks.map(t => `
+              <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; padding:4px 8px; background:var(--bg); border-radius:8px;">
+                <span style="font-size:13px;">• ${escapeHtml(t.title)}</span>
+                <button class="btn sm danger" onclick="deleteQuestTask(${t.id})">Remove</button>
+              </div>
+            `).join("") : `<div class="last-sent">No tasks in this category yet.</div>`}
+          </div>
+          <div style="display:flex; gap:8px; align-items:flex-end;">
+            <textarea id="catTasks_${c.id}" rows="2" placeholder="Add tasks to ${escapeHtml(c.name)} (one per line)..." style="flex:1; padding:6px 10px; border-radius:8px; border:1px solid var(--border); font-family:inherit; font-size:13px; resize:vertical;"></textarea>
+            <button class="btn sm primary" onclick="addQuestTasks(${c.id})">+ Add Tasks</button>
+          </div>
+        </div>
+      `).join("") : `<div class="last-sent">No task categories yet. Create your first category above!</div>`;
+    }
+
+    document.getElementById("saveQuestConfigBtn").addEventListener("click", async () => {
+      const payload = {
+        quest_completion_bonus: Number(document.getElementById("qCompBonus").value) || 0,
+        streak_3_bonus: Number(document.getElementById("qStreak3Bonus").value) || 0,
+        streak_7_bonus: Number(document.getElementById("qStreak7Bonus").value) || 0,
+        nudge_enabled: document.getElementById("qNudgeEnabled").checked,
+        nudge_hour_et: Number(document.getElementById("qNudgeHour").value),
+        nudge_message: document.getElementById("qNudgeMessage").value,
+      };
+      const res = await fetch("/api/quests/config", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (res.ok) {
+        showToast("Quest & nudge settings saved!");
+      } else {
+        const err = await res.json();
+        showToast(err.detail || "Failed to save settings");
+      }
+    });
+
+    document.getElementById("sendAllQuestsBtn").addEventListener("click", async () => {
+      await sendQuestNow(null, false);
+    });
+
+    document.getElementById("addCategoryBtn").addEventListener("click", async () => {
+      const input = document.getElementById("newCategoryName");
+      const name = input.value.trim();
+      if (!name) return showToast("Enter a category name");
+      const res = await fetch("/api/quest-categories", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name }),
+      });
+      if (res.ok) {
+        input.value = "";
+        await loadQuestsDashboard();
+        showToast("Category added");
+      }
+    });
+
+    window.toggleUserQuests = async (uid, enabled) => {
+      await fetch(`/api/users/${encodeURIComponent(uid)}/quests`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled }),
+      });
+      await loadQuestsDashboard();
+      showToast(enabled ? "Daily quests enabled for user" : "Daily quests disabled");
+    };
+
+    window.sendQuestNow = async (uid, forceReroll) => {
+      const res = await fetch("/api/quests/send-now", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ telegram_user_id: uid, force_reroll: !!forceReroll }),
+      });
+      const data = await res.json();
+      const sentCount = (data.results || []).filter(r => r.sent).length;
+      if (sentCount > 0) {
+        showToast(`Sent quest to ${sentCount} user${sentCount === 1 ? "" : "s"}!`);
+      } else {
+        const reason = (data.results && data.results[0] && data.results[0].reason) || "No quest-enabled users or no tasks configured";
+        showToast(reason);
+      }
+    };
+
+    window.renameCategory = async (id, currentName) => {
+      const name = prompt("Category name:", currentName);
+      if (name === null || !name.trim()) return;
+      await fetch(`/api/quest-categories/${id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: name.trim() }),
+      });
+      await loadQuestsDashboard();
+      showToast("Category renamed");
+    };
+
+    window.deleteCategory = async (id) => {
+      if (!confirm("Delete this category and all of its tasks?")) return;
+      await fetch(`/api/quest-categories/${id}`, { method: "DELETE" });
+      await loadQuestsDashboard();
+      showToast("Category deleted");
+    };
+
+    window.addQuestTasks = async (catId) => {
+      const ta = document.getElementById(`catTasks_${catId}`);
+      const titles = ta.value.trim();
+      if (!titles) return showToast("Enter at least one task");
+      const res = await fetch(`/api/quest-categories/${catId}/tasks`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ titles }),
+      });
+      if (res.ok) {
+        ta.value = "";
+        await loadQuestsDashboard();
+        showToast("Tasks added");
+      }
+    };
+
+    window.deleteQuestTask = async (taskId) => {
+      await fetch(`/api/quest-tasks/${taskId}`, { method: "DELETE" });
+      await loadQuestsDashboard();
+      showToast("Task removed");
+    };
+
   </script>
 </body>
 </html>
