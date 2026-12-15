@@ -351,6 +351,12 @@ def init_db() -> None:
         if "lockbox_client_secret" not in user_cols:
             conn.execute("ALTER TABLE users ADD COLUMN lockbox_client_secret TEXT DEFAULT ''")
 
+        dqi_cols = {r[1] for r in conn.execute("PRAGMA table_info(daily_quest_items)").fetchall()}
+        if "is_bonus" not in dqi_cols:
+            conn.execute("ALTER TABLE daily_quest_items ADD COLUMN is_bonus INTEGER NOT NULL DEFAULT 0")
+        if "is_custom" not in dqi_cols:
+            conn.execute("ALTER TABLE daily_quest_items ADD COLUMN is_custom INTEGER NOT NULL DEFAULT 0")
+
         for key, val in DEFAULT_SETTINGS.items():
             conn.execute(
                 "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
@@ -756,6 +762,28 @@ class TelegramClient:
         with file_path.open("rb") as fh:
             return await self.call("sendPhoto", data=data, files={"photo": (file_path.name, fh)})
 
+    async def send_video_id(
+        self,
+        chat_id: str | int,
+        file_id: str,
+        caption: str = "",
+        reply_markup: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"chat_id": str(chat_id), "video": file_id}
+        if caption:
+            payload["caption"] = caption
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
+        return await self.call("sendVideo", json_body=payload)
+
+    async def send_video_note_id(
+        self,
+        chat_id: str | int,
+        file_id: str,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"chat_id": str(chat_id), "video_note": file_id}
+        return await self.call("sendVideoNote", json_body=payload)
+
     async def send_media_group_files(
         self, chat_id: str | int, file_paths: list[Path], caption: str = ""
     ) -> list[dict[str, Any]]:
@@ -992,13 +1020,11 @@ async def review_lockbox_request(
     return result
 
 
-def build_main_menu_markup(
+def build_verify_submenu_markup(
     conn: Optional[sqlite3.Connection] = None, user_id: Optional[str] = None
 ) -> dict[str, Any]:
-    rows: list[list[dict[str, str]]] = [
-        [{"text": "Upload clothing", "callback_data": "action:upload_clothing"}],
-        [{"text": "Upload verification picture", "callback_data": "action:upload_verification"}],
-    ]
+    rows: list[list[dict[str, str]]] = []
+    items: list[sqlite3.Row] = []
     if user_id:
         if conn is not None:
             _, items = get_active_quest_items(conn, user_id)
@@ -1006,16 +1032,88 @@ def build_main_menu_markup(
             with get_db() as tmp_conn:
                 _, items = get_active_quest_items(tmp_conn, user_id)
         for item in items:
+            if item["status"] == "approved":
+                continue
+            prefix = "✨ " if item["is_bonus"] else ("📌 " if item["is_custom"] else "")
+            suffix = " (⏳ Pending)" if item["status"] == "submitted" else ""
             rows.append(
                 [
                     {
-                        "text": f"Verify {item['category_name']}",
+                        "text": f"{prefix}Verify {item['category_name']}{suffix}",
                         "callback_data": f"action:verify_task:{item['id']}",
                     }
                 ]
             )
-    rows.append([{"text": "Select a Reward (3 Random Choices)", "callback_data": "action:rewards"}])
-    rows.append([{"text": "Points History", "callback_data": "action:history"}])
+        regular_items = [it for it in items if not it["is_bonus"] and not it["is_custom"]]
+        if regular_items and all(it["status"] == "approved" for it in regular_items):
+            rows.append([{"text": "✨ Get a Bonus Task", "callback_data": "action:claim_bonus_task"}])
+    rows.append([{"text": "Upload verification picture", "callback_data": "action:upload_verification"}])
+    rows.append([{"text": "← Back to Main Menu", "callback_data": "action:menu_main"}])
+    return {"inline_keyboard": rows}
+
+
+def build_clothing_submenu_markup() -> dict[str, Any]:
+    return {
+        "inline_keyboard": [
+            [{"text": "📷 Upload clothing", "callback_data": "action:upload_clothing"}],
+            [{"text": "← Back to Main Menu", "callback_data": "action:menu_main"}],
+        ]
+    }
+
+
+def format_tasks_submenu_text(items: list[sqlite3.Row]) -> str:
+    if not items:
+        return (
+            "📋 Tasks\n\n"
+            "No daily tasks assigned right now.\n"
+            "Tap Upload verification picture below to submit a general verification photo:"
+        )
+    lines = ["📋 Today's Tasks", ""]
+    for it in items:
+        if it["status"] == "approved":
+            icon = "✅"
+            status_note = f" (+{it['points_awarded']} pts)" if it["points_awarded"] else " (Done)"
+        elif it["status"] == "submitted":
+            icon = "⏳"
+            status_note = " (Waiting for approval)"
+        else:
+            icon = "⬜"
+            status_note = ""
+        tag = " [Bonus]" if it["is_bonus"] else (" [Custom]" if it["is_custom"] else "")
+        lines.append(f"{icon} [{it['category_name']}]{tag} {it['task_title']}{status_note}")
+    remaining = [it for it in items if it["status"] != "approved"]
+    regular_items = [it for it in items if not it["is_bonus"] and not it["is_custom"]]
+    all_regular_done = bool(regular_items) and all(it["status"] == "approved" for it in regular_items)
+    lines.append("")
+    if all_regular_done and not remaining:
+        lines.append("🎉 All of today's tasks are complete! Tap ✨ Get a Bonus Task below if you'd like an extra task.")
+    elif remaining:
+        lines.append("Tap an unfinished task below to submit your verification photo:")
+    return "\n".join(lines)
+
+
+def build_main_menu_markup(
+    conn: Optional[sqlite3.Connection] = None, user_id: Optional[str] = None
+) -> dict[str, Any]:
+    remaining_count = 0
+    if user_id:
+        if conn is not None:
+            _, items = get_active_quest_items(conn, user_id)
+        else:
+            with get_db() as tmp_conn:
+                _, items = get_active_quest_items(tmp_conn, user_id)
+        remaining_count = sum(1 for it in items if it["status"] != "approved")
+    tasks_label = (
+        f"📋 Tasks ({remaining_count} left)"
+        if remaining_count > 0
+        else "📋 Tasks"
+    )
+    rows: list[list[dict[str, str]]] = [
+        [{"text": tasks_label, "callback_data": "action:menu_tasks"}],
+        [{"text": "👗 Clothing Wardrobe", "callback_data": "action:menu_clothing"}],
+        [{"text": "Select a Reward (3 Random Choices)", "callback_data": "action:rewards"}],
+        [{"text": "Points History", "callback_data": "action:history"}],
+    ]
     if user_id:
         def _has_lockbox(c: sqlite3.Connection) -> bool:
             u_row = c.execute(
@@ -1229,7 +1327,7 @@ async def review_submission(
                     ).fetchone()
                     if quest and not quest["bonus_awarded"]:
                         all_items = conn.execute(
-                            "SELECT status, submitted_at FROM daily_quest_items WHERE quest_id = ?",
+                            "SELECT status, submitted_at FROM daily_quest_items WHERE quest_id = ? AND is_bonus = 0 AND is_custom = 0",
                             (quest["id"],),
                         ).fetchall()
                         if all_items and all(
@@ -1382,6 +1480,93 @@ async def handle_callback_query(
         await send_points_menu(client, chat_id, user_id)
         return
 
+    if data == "action:menu_main":
+        with get_db() as conn:
+            conn.execute(
+                "UPDATE users SET pending_upload_mode = NULL, updated_at = ? WHERE telegram_user_id = ?",
+                (utc_now_iso(), user_id),
+            )
+            menu_markup = build_main_menu_markup(conn, user_id)
+        await client.answer_callback_query(cb_id)
+        await client.send_text(chat_id, "Main Menu — choose an option below:", reply_markup=menu_markup)
+        return
+
+    if data in ("action:menu_tasks", "action:menu_verify"):
+        with get_db() as conn:
+            _, items = get_active_quest_items(conn, user_id)
+            verify_markup = build_verify_submenu_markup(conn, user_id)
+        await client.answer_callback_query(cb_id)
+        await client.send_text(chat_id, format_tasks_submenu_text(items), reply_markup=verify_markup)
+        return
+
+    if data == "action:claim_bonus_task":
+        with get_db() as conn:
+            quest, items = get_active_quest_items(conn, user_id)
+            regular_items = [it for it in items if not it["is_bonus"] and not it["is_custom"]]
+            if not quest or not regular_items or not all(it["status"] == "approved" for it in regular_items):
+                await client.answer_callback_query(
+                    cb_id,
+                    text="Finish and get all of today's regular tasks approved first!",
+                    show_alert=True,
+                )
+                return
+            used_task_ids = {int(it["task_id"]) for it in items if it["task_id"] is not None}
+            used_cat_ids = {int(it["category_id"]) for it in items if it["category_id"] is not None}
+            candidates = conn.execute(
+                """
+                SELECT t.id AS task_id, t.title AS task_title, c.id AS category_id, c.name AS category_name
+                FROM quest_tasks t
+                JOIN quest_categories c ON c.id = t.category_id
+                WHERE t.active = 1 AND c.active = 1
+                """
+            ).fetchall()
+            # Prefer a category not yet assigned today; fallback to any unused task
+            unused_cat_tasks = [c for c in candidates if int(c["category_id"]) not in used_cat_ids]
+            unused_tasks = [c for c in candidates if int(c["task_id"]) not in used_task_ids]
+            pool = unused_cat_tasks or unused_tasks
+            if not pool:
+                await client.answer_callback_query(
+                    cb_id,
+                    text="You've already done every available task today!",
+                    show_alert=True,
+                )
+                return
+            pick = random.choice(pool)
+            conn.execute(
+                """
+                INSERT INTO daily_quest_items (quest_id, category_id, category_name, task_id, task_title, status, is_bonus, is_custom)
+                VALUES (?, ?, ?, ?, ?, 'pending', 1, 0)
+                """,
+                (quest["id"], pick["category_id"], pick["category_name"], pick["task_id"], pick["task_title"]),
+            )
+            _, updated_items = get_active_quest_items(conn, user_id)
+            verify_markup = build_verify_submenu_markup(conn, user_id)
+        await client.answer_callback_query(cb_id, text="Bonus task added!")
+        await client.send_text(
+            chat_id,
+            f"✨ Bonus Task Added!\n[{pick['category_name']}] {pick['task_title']}\n\n" + format_tasks_submenu_text(updated_items),
+            reply_markup=verify_markup,
+        )
+        if ADMIN_CHAT_ID and str(chat_id) != ADMIN_CHAT_ID:
+            handle = f" (@{username})" if username else ""
+            try:
+                await client.send_text(
+                    ADMIN_CHAT_ID,
+                    f"✨ {full_name}{handle} claimed a Bonus Task:\n[{pick['category_name']}] {pick['task_title']}",
+                )
+            except Exception as exc:
+                logger.error("Failed notifying admin about bonus task: %s", exc)
+        return
+
+    if data == "action:menu_clothing":
+        await client.answer_callback_query(cb_id)
+        await client.send_text(
+            chat_id,
+            "👗 Clothing Wardrobe\n\nPhotos uploaded here go straight into your clothing album (they are NOT sent for verification or points).",
+            reply_markup=build_clothing_submenu_markup(),
+        )
+        return
+
     if data == "action:upload_clothing":
         with get_db() as conn:
             conn.execute(
@@ -1438,7 +1623,7 @@ async def handle_callback_query(
         await client.answer_callback_query(cb_id)
         await client.send_text(
             chat_id,
-            f"Ready to verify [{item['category_name']}]: {item['task_title']}\nSend your private verification photo now (+1 to +3 pts when approved). (Send /cancel to cancel.)",
+            f"Ready to verify [{item['category_name']}]: {item['task_title']}\nSend your private verification photo or short video now (+1 to +3 pts when approved). (Send /cancel to cancel.)",
         )
         return
 
@@ -2012,6 +2197,8 @@ async def handle_telegram_update(update: dict[str, Any], client: TelegramClient)
 
     file_id = None
     file_unique_id = None
+    is_video = False
+    is_video_note = False
 
     if message.get("photo"):
         largest = message["photo"][-1]
@@ -2021,6 +2208,21 @@ async def handle_telegram_update(update: dict[str, Any], client: TelegramClient)
         doc = message["document"]
         file_id = doc["file_id"]
         file_unique_id = doc["file_unique_id"]
+    elif message.get("video"):
+        vid = message["video"]
+        file_id = vid["file_id"]
+        file_unique_id = vid["file_unique_id"]
+        is_video = True
+    elif message.get("video_note"):
+        vn = message["video_note"]
+        file_id = vn["file_id"]
+        file_unique_id = vn["file_unique_id"]
+        is_video_note = True
+    elif message.get("document") and str(message["document"].get("mime_type", "")).startswith("video/"):
+        doc = message["document"]
+        file_id = doc["file_id"]
+        file_unique_id = doc["file_unique_id"]
+        is_video = True
 
     if not file_id:
         return
@@ -2062,7 +2264,10 @@ async def handle_telegram_update(update: dict[str, Any], client: TelegramClient)
             await client.send_text(chat_id, "That quest task is no longer active. Please pick an option from /menu.")
             return
 
-        local_filename = await client.download_file(file_id, UPLOADS_DIR)
+        if is_video or is_video_note:
+            local_filename = ""
+        else:
+            local_filename = await client.download_file(file_id, UPLOADS_DIR)
         now = utc_now_iso()
         with get_db() as conn:
             cur = conn.execute(
@@ -2091,8 +2296,9 @@ async def handle_telegram_update(update: dict[str, Any], client: TelegramClient)
 
         if ADMIN_CHAT_ID:
             handle = f" (@{username})" if username else ""
+            media_word = "video" if (is_video or is_video_note) else "photo"
             admin_cap = (
-                f"Quest task verification from {full_name}{handle}\n"
+                f"Quest task {media_word} verification from {full_name}{handle}\n"
                 f"Category: {item['category_name']}\n"
                 f"Task: {item['task_title']}\n"
                 f"Choose points to award:"
@@ -2100,18 +2306,44 @@ async def handle_telegram_update(update: dict[str, Any], client: TelegramClient)
             if caption:
                 admin_cap += f"\nCaption: {caption}"
             try:
-                await client.send_photo_file(
-                    ADMIN_CHAT_ID,
-                    UPLOADS_DIR / local_filename,
-                    caption=admin_cap,
-                    reply_markup=build_approval_markup(sub_id),
-                )
+                if is_video:
+                    await client.send_video_id(
+                        ADMIN_CHAT_ID,
+                        file_id,
+                        caption=admin_cap,
+                        reply_markup=build_approval_markup(sub_id),
+                    )
+                elif is_video_note:
+                    await client.send_video_note_id(ADMIN_CHAT_ID, file_id)
+                    await client.send_text(
+                        ADMIN_CHAT_ID,
+                        admin_cap,
+                        reply_markup=build_approval_markup(sub_id),
+                    )
+                else:
+                    await client.send_photo_file(
+                        ADMIN_CHAT_ID,
+                        UPLOADS_DIR / local_filename,
+                        caption=admin_cap,
+                        reply_markup=build_approval_markup(sub_id),
+                    )
             except Exception as exc:
-                logger.error("Failed to forward quest task photo to ADMIN_CHAT_ID: %s", exc)
+                logger.error("Failed to forward quest task %s to ADMIN_CHAT_ID: %s", media_word, exc)
 
+        media_label = "video" if (is_video or is_video_note) else "photo"
         await client.send_text(
             chat_id,
-            f"Verification photo for [{item['category_name']}] received and sent to the admin for approval! You'll receive your points once approved.",
+            f"Verification {media_label} for [{item['category_name']}] received and sent to the admin for approval! You'll receive your points once approved.",
+            reply_markup=menu_markup,
+        )
+        return
+
+    if is_video or is_video_note:
+        with get_db() as conn:
+            menu_markup = build_main_menu_markup(conn, user_id)
+        await client.send_text(
+            chat_id,
+            "Short videos can only be submitted for quest task verification (tap 📋 Tasks and select a task first). Please send a photo for clothing or general verification.",
             reply_markup=menu_markup,
         )
         return
@@ -2278,6 +2510,16 @@ async def send_quest_to_user(
     )
     if client.configured and chat_id:
         await client.send_text(chat_id, "\n".join(lines), reply_markup=markup)
+        if ADMIN_CHAT_ID and str(chat_id) != ADMIN_CHAT_ID:
+            u_name = user_row["display_name"] if "display_name" in user_row.keys() else uid
+            u_handle = f" (@{user_row['username']})" if ("username" in user_row.keys() and user_row["username"]) else ""
+            admin_lines = [f"📋 Daily Quest sent to {u_name}{u_handle} ({quest_date}):"]
+            for idx, it in enumerate(items, start=1):
+                admin_lines.append(f"{idx}. [{it['category_name']}] {it['task_title']}")
+            try:
+                await client.send_text(ADMIN_CHAT_ID, "\n".join(admin_lines))
+            except Exception as exc:
+                logger.error("Failed notifying admin about daily quest for %s: %s", uid, exc)
     return {"telegram_user_id": uid, "sent": True, "task_count": len(items), "quest_id": quest["id"]}
 
 
@@ -2596,7 +2838,7 @@ def api_list_photos(
     return [
         {
             "id": r["id"],
-            "url": f"/uploads/{r['local_filename']}",
+            "url": f"/uploads/{r['local_filename']}" if r["local_filename"] else "",
             "uploaded_by": r["uploaded_by"],
             "uploader_user_id": r["uploader_user_id"],
             "uploader_username": r["uploader_username"],
@@ -2785,7 +3027,7 @@ def api_history(limit: int = Query(50, ge=1, le=200)):
             "selected_at": r["selected_at"],
             "selected_date": r["selected_date"],
             "caption_sent": r["caption_sent"],
-            "url": f"/uploads/{r['local_filename']}",
+            "url": f"/uploads/{r['local_filename']}" if r["local_filename"] else "",
             "uploaded_by": r["uploaded_by"],
             "recipient_name": r["recipient_name"],
         }
@@ -3030,6 +3272,7 @@ def api_list_users():
                 choice_titles = [rewards_map[int(i)] for i in ids if int(i) in rewards_map]
             except (ValueError, TypeError):
                 choice_titles = []
+        active_q, active_items = get_active_quest_items(conn, u["telegram_user_id"])
         result.append(
             {
                 "telegram_user_id": u["telegram_user_id"],
@@ -3047,6 +3290,19 @@ def api_list_users():
                 "lockbox_device_id": u["lockbox_device_id"] or "",
                 "lockbox_client_id": u["lockbox_client_id"] or "",
                 "has_custom_lockbox_credentials": bool((u["lockbox_client_id"] or "").strip() and (u["lockbox_client_secret"] or "").strip()),
+                "active_quest_date": active_q["quest_date"] if active_q else None,
+                "active_quest_items": [
+                    {
+                        "id": it["id"],
+                        "category_name": it["category_name"],
+                        "task_title": it["task_title"],
+                        "status": it["status"],
+                        "is_bonus": bool(it["is_bonus"]),
+                        "is_custom": bool(it["is_custom"]),
+                        "points_awarded": int(it["points_awarded"] or 0),
+                    }
+                    for it in active_items
+                ],
                 "updated_at": u["updated_at"],
             }
         )
@@ -3133,7 +3389,7 @@ def api_list_submissions(limit: int = Query(40, ge=1, le=200)):
         {
             "id": r["id"],
             "submission_type": r["submission_type"],
-            "url": f"/uploads/{r['local_filename']}",
+            "url": f"/uploads/{r['local_filename']}" if r["local_filename"] else "",
             "caption": r["caption"],
             "points_awarded": r["points_awarded"],
             "pending_points": r["pending_points"],
@@ -3409,6 +3665,79 @@ def api_update_quest_config(req: QuestConfigUpdate):
                 (key, val),
             )
     return api_get_quest_config()
+
+
+class CustomQuestTaskCreate(BaseModel):
+    task_title: str
+    category_name: str = "Custom"
+
+
+@app.post("/api/users/{telegram_user_id}/quests/custom-task")
+async def api_add_custom_quest_task(telegram_user_id: str, req: CustomQuestTaskCreate):
+    title = req.task_title.strip()
+    cat_name = (req.category_name or "Custom").strip() or "Custom"
+    if not title:
+        raise HTTPException(status_code=400, detail="Task description cannot be empty")
+    now = utc_now_iso()
+    quest_date = today_eastern_str()
+    with get_db() as conn:
+        user = conn.execute(
+            "SELECT * FROM users WHERE telegram_user_id = ?", (telegram_user_id,)
+        ).fetchone()
+        if not user:
+            raise HTTPException(status_code=404, detail="User not found")
+        quest, _ = get_active_quest_items(conn, telegram_user_id)
+        if not quest:
+            settings = get_settings(conn)
+            send_hour = settings.get("quest_send_hour_et", 6)
+            window_start, window_end = quest_window_for_date(quest_date, send_hour=send_hour)
+            cur = conn.execute(
+                """
+                INSERT INTO daily_quests (telegram_user_id, quest_date, window_start, window_end, bonus_awarded, streak_bonus_awarded, nudge_sent, created_at)
+                VALUES (?, ?, ?, ?, 0, 0, 0, ?)
+                """,
+                (telegram_user_id, quest_date, window_start, window_end, now),
+            )
+            quest_id = cur.lastrowid
+        else:
+            quest_id = quest["id"]
+        cur = conn.execute(
+            """
+            INSERT INTO daily_quest_items (quest_id, category_id, category_name, task_id, task_title, status, is_bonus, is_custom)
+            VALUES (?, NULL, ?, NULL, ?, 'pending', 0, 1)
+            """,
+            (quest_id, cat_name, title),
+        )
+        item_id = cur.lastrowid
+        menu_markup = build_main_menu_markup(conn, telegram_user_id)
+        chat_id = user["chat_id"]
+
+    if tg_client.configured and chat_id:
+        try:
+            await tg_client.send_text(
+                chat_id,
+                f"📌 New custom task assigned!\n[{cat_name}] {title}\n\nTap 📋 Tasks below when you're ready to submit your verification photo.",
+                reply_markup=menu_markup,
+            )
+        except Exception as exc:
+            logger.error("Failed notifying user %s about custom task: %s", telegram_user_id, exc)
+    return {
+        "id": item_id,
+        "quest_id": quest_id,
+        "category_name": cat_name,
+        "task_title": title,
+        "status": "pending",
+        "is_custom": True,
+    }
+
+
+@app.delete("/api/quest-items/{item_id}")
+def api_delete_quest_item(item_id: int):
+    with get_db() as conn:
+        cur = conn.execute("DELETE FROM daily_quest_items WHERE id = ?", (item_id,))
+        if cur.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Quest item not found")
+    return {"deleted": item_id}
 
 
 @app.post("/api/quests/send-now")
