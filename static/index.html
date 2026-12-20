@@ -742,6 +742,38 @@
     </div>
   </div>
 
+  <div class="modal-backdrop" id="taskAudioModal">
+    <div class="modal" style="max-width:520px;">
+      <div class="modal-header">
+        <strong id="taskAudioModalTitle">🎧 Task Audio Files</strong>
+        <button class="btn" id="closeTaskAudioModalBtn">Close</button>
+      </div>
+      <div class="modal-body" style="display:flex; flex-direction:column; gap:12px;">
+        <div class="last-sent">
+          Choose <strong>Random Pool</strong> (picks randomly for any user) or a <strong>specific user</strong>, then tap <strong>Send via Telegram</strong> to drop audio files directly to your bot — stored on Telegram's cloud with <strong>0 bytes used on Railway</strong>.
+        </div>
+        <div class="field">
+          <label for="taskAudioUserSelect">Assign To</label>
+          <select id="taskAudioUserSelect">
+            <option value="">🎲 Random Pool (All Users)</option>
+          </select>
+        </div>
+        <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+          <button class="btn primary" id="tgCaptureAudioBtn" type="button" style="flex:1;">📲 Send via Telegram (No Railway Storage)</button>
+          <button class="btn sm" id="refreshTaskAudioBtn" type="button">Refresh</button>
+        </div>
+        <details style="font-size:12px; color:var(--muted);">
+          <summary style="cursor:pointer;">Or upload directly to Railway instead</summary>
+          <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-top:8px;">
+            <input type="file" id="taskAudioFileInput" accept="audio/*,.mp3,.m4a,.ogg,.wav,.aac,.opus" multiple style="flex:1;" />
+            <button class="btn sm" id="uploadTaskAudioBtn" type="button">Upload to Server</button>
+          </div>
+        </details>
+        <div class="list-stack" id="taskAudioList"></div>
+      </div>
+    </div>
+  </div>
+
   <div class="toast" id="toast"></div>
 
   <script>
@@ -1466,6 +1498,9 @@
       const cfg = await cfgRes.json();
       const cats = await catsRes.json();
       const users = await usersRes.json();
+      window._questUsers = users;
+      window._questTasksById = {};
+      cats.forEach(c => (c.tasks || []).forEach(t => { window._questTasksById[t.id] = { ...t, category_name: c.name }; }));
 
       document.getElementById("qCompBonus").value = cfg.quest_completion_bonus;
       document.getElementById("qStreak3Bonus").value = cfg.streak_3_bonus;
@@ -1477,6 +1512,11 @@
       const quList = document.getElementById("questUsersList");
       quList.innerHTML = users.length ? users.map(u => {
         const items = u.active_quest_items || [];
+        const excludedSet = new Set(u.excluded_quest_category_ids || []);
+        const catPillsHtml = cats.length ? cats.map(c => {
+          const isExcluded = excludedSet.has(c.id);
+          return `<button type="button" class="btn sm" onclick="toggleUserExcludedCategory('${escapeHtml(u.telegram_user_id)}', ${c.id}, decodeURIComponent('${encodeURIComponent(c.name)}'))" title="${isExcluded ? "Click to include this category in quests" : "Click to exclude this category from quests"}" style="font-size:11px; padding:3px 8px; ${isExcluded ? "background:#fee2e2; color:#991b1b; border-color:#fca5a5; text-decoration:line-through;" : "background:#ecfdf5; color:#065f46; border-color:#a7f3d0;"}">${isExcluded ? "✕" : "✓"} ${escapeHtml(c.name)}</button>`;
+        }).join("") : "";
         const tasksHtml = items.length ? items.map(it => {
           const icon = it.status === "approved" ? "✅" : (it.status === "submitted" ? "⏳" : "⬜");
           const statusBadge = it.status === "approved"
@@ -1513,6 +1553,11 @@
               <button class="btn sm" onclick="sendQuestNow('${escapeHtml(u.telegram_user_id)}', true)">Send Quest</button>
             </div>
           </div>
+          ${cats.length ? `
+          <div style="display:flex; align-items:center; gap:5px; flex-wrap:wrap; padding:4px 0 2px 4px;">
+            <span class="last-sent" style="font-size:11px; margin-right:2px;">Categories (click to exclude):</span>
+            ${catPillsHtml}
+          </div>` : ""}
           <div style="display:flex; flex-direction:column; gap:5px; padding-left:4px;">
             ${tasksHtml}
           </div>
@@ -1539,12 +1584,18 @@
             </div>
           </div>
           <div style="display:flex; flex-direction:column; gap:6px; padding-left:6px;">
-            ${c.tasks.length ? c.tasks.map(t => `
-              <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; padding:4px 8px; background:var(--bg); border-radius:8px;">
-                <span style="font-size:13px;">• ${escapeHtml(t.title)}</span>
-                <button class="btn sm danger" onclick="deleteQuestTask(${t.id})">Remove</button>
+            ${c.tasks.length ? c.tasks.map(t => {
+              const afCount = (t.audio_files || []).length;
+              return `
+              <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; padding:4px 8px; background:var(--bg); border-radius:8px; flex-wrap:wrap;">
+                <span style="font-size:13px;">• ${escapeHtml(t.title)}${afCount ? ` <span class="tag verify" style="margin-left:4px;">🎧 ${afCount} audio</span>` : ""}</span>
+                <div class="item-actions">
+                  <button class="btn sm ${afCount ? "primary" : ""}" onclick="openTaskAudioModal(${t.id})">🎧 Audio${afCount ? ` (${afCount})` : ""}</button>
+                  <button class="btn sm danger" onclick="deleteQuestTask(${t.id})">Remove</button>
+                </div>
               </div>
-            `).join("") : `<div class="last-sent">No tasks in this category yet.</div>`}
+            `;
+            }).join("") : `<div class="last-sent">No tasks in this category yet.</div>`}
           </div>
           <div style="display:flex; gap:8px; align-items:flex-end;">
             <textarea id="catTasks_${c.id}" rows="2" placeholder="Add tasks to ${escapeHtml(c.name)} (one per line)..." style="flex:1; padding:6px 10px; border-radius:8px; border:1px solid var(--border); font-family:inherit; font-size:13px; resize:vertical;"></textarea>
@@ -1595,6 +1646,29 @@
         showToast("Category added");
       }
     });
+
+    window.toggleUserExcludedCategory = async (uid, catId, catName) => {
+      const user = (window._questUsers || []).find(u => u.telegram_user_id === uid);
+      const current = new Set((user && user.excluded_quest_category_ids) || []);
+      let actionLabel = "Excluded";
+      if (current.has(catId)) {
+        current.delete(catId);
+        actionLabel = "Included";
+      } else {
+        current.add(catId);
+      }
+      const res = await fetch(`/api/users/${encodeURIComponent(uid)}/quests/excluded-categories`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ category_ids: Array.from(current) }),
+      });
+      if (!res.ok) {
+        showToast("Failed to update excluded categories");
+        return;
+      }
+      showToast(`${actionLabel} "${catName}" for ${user ? user.display_name : "user"}`);
+      await loadQuestsDashboard();
+    };
 
     window.toggleUserQuests = async (uid, enabled) => {
       await fetch(`/api/users/${encodeURIComponent(uid)}/quests`, {
@@ -1809,6 +1883,113 @@
       } else {
         const err = await res.json();
         showToast(err.detail || "Could not process lockbox request");
+      }
+    };
+
+
+    let _audioModalTaskId = null;
+    const taskAudioModal = document.getElementById("taskAudioModal");
+    const taskAudioModalTitle = document.getElementById("taskAudioModalTitle");
+    const taskAudioUserSelect = document.getElementById("taskAudioUserSelect");
+    const taskAudioFileInput = document.getElementById("taskAudioFileInput");
+    const taskAudioList = document.getElementById("taskAudioList");
+
+    function closeTaskAudioModal() {
+      taskAudioModal.classList.remove("open");
+      _audioModalTaskId = null;
+    }
+
+    document.getElementById("closeTaskAudioModalBtn").addEventListener("click", closeTaskAudioModal);
+    taskAudioModal.addEventListener("click", (e) => {
+      if (e.target === taskAudioModal) closeTaskAudioModal();
+    });
+
+    function renderTaskAudioModalList() {
+      const task = (window._questTasksById || {})[_audioModalTaskId];
+      if (!task) return;
+      const files = task.audio_files || [];
+      taskAudioList.innerHTML = files.length ? files.map(f => {
+        const targetBadge = f.telegram_user_id
+          ? `<span class="tag rarity-uncommon">👤 ${escapeHtml(f.user_display_name || f.telegram_user_id)}</span>`
+          : `<span class="tag today">🎲 Random Pool</span>`;
+        return `
+          <div class="list-item">
+            <div>
+              <strong>${escapeHtml(f.original_name)}</strong> ${targetBadge}${f.stored_on_telegram ? ` <span class="tag verify">📲 Telegram</span>` : ""}
+            </div>
+            <button class="btn sm danger" onclick="deleteTaskAudio(${f.id})">Delete</button>
+          </div>
+        `;
+      }).join("") : `<div class="last-sent">No audio files attached to this task yet.</div>`;
+    }
+
+    window.openTaskAudioModal = (taskId) => {
+      const task = (window._questTasksById || {})[taskId];
+      if (!task) return;
+      _audioModalTaskId = taskId;
+      taskAudioModalTitle.textContent = `🎧 Audio — ${task.title}`;
+      const users = window._questUsers || [];
+      taskAudioUserSelect.innerHTML =
+        `<option value="">🎲 Random Pool (All Users)</option>` +
+        users.map(u => `<option value="${escapeHtml(u.telegram_user_id)}">👤 ${escapeHtml(u.display_name)} (User-specific)</option>`).join("");
+      taskAudioFileInput.value = "";
+      renderTaskAudioModalList();
+      taskAudioModal.classList.add("open");
+    };
+
+    document.getElementById("tgCaptureAudioBtn").addEventListener("click", async () => {
+      if (!_audioModalTaskId) return;
+      const uid = taskAudioUserSelect.value || "";
+      const res = await fetch(`/api/quest-tasks/${_audioModalTaskId}/audio/telegram-capture`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ telegram_user_id: uid }),
+      });
+      if (res.ok) {
+        showToast("Bot messaged you in Telegram — send your audio files there!");
+      } else {
+        const err = await res.json();
+        showToast(err.detail || "Could not start Telegram capture");
+      }
+    });
+
+    document.getElementById("refreshTaskAudioBtn").addEventListener("click", async () => {
+      await loadQuestsDashboard();
+      renderTaskAudioModalList();
+      showToast("Refreshed audio list");
+    });
+
+    document.getElementById("uploadTaskAudioBtn").addEventListener("click", async () => {
+      if (!_audioModalTaskId) return;
+      const files = Array.from(taskAudioFileInput.files || []);
+      if (!files.length) return showToast("Choose at least one audio file first");
+      const uid = taskAudioUserSelect.value || "";
+      let uploaded = 0;
+      for (const f of files) {
+        const fd = new FormData();
+        fd.append("file", f);
+        fd.append("telegram_user_id", uid);
+        const res = await fetch(`/api/quest-tasks/${_audioModalTaskId}/audio`, { method: "POST", body: fd });
+        if (res.ok) uploaded++;
+        else {
+          const err = await res.json();
+          showToast(err.detail || "Upload failed");
+        }
+      }
+      if (uploaded > 0) {
+        taskAudioFileInput.value = "";
+        await loadQuestsDashboard();
+        renderTaskAudioModalList();
+        showToast(`Uploaded ${uploaded} audio file${uploaded === 1 ? "" : "s"}`);
+      }
+    });
+
+    window.deleteTaskAudio = async (audioId) => {
+      const res = await fetch(`/api/quest-task-audio/${audioId}`, { method: "DELETE" });
+      if (res.ok) {
+        await loadQuestsDashboard();
+        renderTaskAudioModalList();
+        showToast("Audio file removed");
       }
     };
 
