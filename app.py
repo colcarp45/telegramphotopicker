@@ -35,6 +35,7 @@ logger = logging.getLogger("telegram_photo_picker")
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = Path(os.getenv("DATA_DIR", str(BASE_DIR / "data")))
 UPLOADS_DIR = DATA_DIR / "uploads"
+AUDIO_DIR = DATA_DIR / "audio"
 DB_PATH = DATA_DIR / "photos.db"
 STATIC_DIR = BASE_DIR / "static"
 
@@ -134,6 +135,7 @@ def today_local_str() -> str:
 def get_db() -> sqlite3.Connection:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+    AUDIO_DIR.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
@@ -302,6 +304,24 @@ def init_db() -> None:
                 created_at TEXT NOT NULL,
                 resolved_at TEXT
             );
+
+            CREATE TABLE IF NOT EXISTS quest_task_audio (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id INTEGER NOT NULL,
+                telegram_user_id TEXT NOT NULL DEFAULT '',
+                local_filename TEXT NOT NULL,
+                original_name TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (task_id) REFERENCES quest_tasks(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS user_excluded_quest_categories (
+                telegram_user_id TEXT NOT NULL,
+                category_id INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (telegram_user_id, category_id),
+                FOREIGN KEY (category_id) REFERENCES quest_categories(id) ON DELETE CASCADE
+            );
             """
         )
 
@@ -356,6 +376,16 @@ def init_db() -> None:
             conn.execute("ALTER TABLE daily_quest_items ADD COLUMN is_bonus INTEGER NOT NULL DEFAULT 0")
         if "is_custom" not in dqi_cols:
             conn.execute("ALTER TABLE daily_quest_items ADD COLUMN is_custom INTEGER NOT NULL DEFAULT 0")
+        if "audio_filename" not in dqi_cols:
+            conn.execute("ALTER TABLE daily_quest_items ADD COLUMN audio_filename TEXT NOT NULL DEFAULT ''")
+        if "audio_original_name" not in dqi_cols:
+            conn.execute("ALTER TABLE daily_quest_items ADD COLUMN audio_original_name TEXT NOT NULL DEFAULT ''")
+        if "audio_file_id" not in dqi_cols:
+            conn.execute("ALTER TABLE daily_quest_items ADD COLUMN audio_file_id TEXT NOT NULL DEFAULT ''")
+
+        qta_cols = {r[1] for r in conn.execute("PRAGMA table_info(quest_task_audio)").fetchall()}
+        if "telegram_file_id" not in qta_cols:
+            conn.execute("ALTER TABLE quest_task_audio ADD COLUMN telegram_file_id TEXT NOT NULL DEFAULT ''")
 
         for key, val in DEFAULT_SETTINGS.items():
             conn.execute(
@@ -419,6 +449,31 @@ def get_active_quest_items(
     return quest, items
 
 
+def pick_audio_for_task(
+    conn: sqlite3.Connection, task_id: Optional[int], user_id: str
+) -> tuple[str, str, str]:
+    """Return (local_filename, telegram_file_id, original_name) for a user+task.
+    Uses user-specific audio if any exists for that user, else picks randomly from the task's shared pool.
+    """
+    if not task_id:
+        return "", "", ""
+    user_rows = conn.execute(
+        "SELECT local_filename, telegram_file_id, original_name FROM quest_task_audio WHERE task_id = ? AND telegram_user_id = ?",
+        (task_id, str(user_id)),
+    ).fetchall()
+    if user_rows:
+        pick = random.choice(user_rows)
+        return pick["local_filename"] or "", pick["telegram_file_id"] or "", pick["original_name"] or ""
+    pool_rows = conn.execute(
+        "SELECT local_filename, telegram_file_id, original_name FROM quest_task_audio WHERE task_id = ? AND (telegram_user_id = '' OR telegram_user_id IS NULL)",
+        (task_id,),
+    ).fetchall()
+    if pool_rows:
+        pick = random.choice(pool_rows)
+        return pick["local_filename"] or "", pick["telegram_file_id"] or "", pick["original_name"] or ""
+    return "", "", ""
+
+
 def create_daily_quest_for_user(
     conn: sqlite3.Connection,
     user_id: str,
@@ -442,8 +497,13 @@ def create_daily_quest_for_user(
         FROM quest_categories c
         WHERE c.active = 1
           AND EXISTS (SELECT 1 FROM quest_tasks t WHERE t.category_id = c.id AND t.active = 1)
+          AND NOT EXISTS (
+              SELECT 1 FROM user_excluded_quest_categories x
+              WHERE x.telegram_user_id = ? AND x.category_id = c.id
+          )
         ORDER BY c.id ASC
-        """
+        """,
+        (user_id,),
     ).fetchall()
     if not cats:
         return None, [], False
@@ -478,12 +538,15 @@ def create_daily_quest_for_user(
         if not tasks:
             continue
         chosen_task = random.choice(tasks)
+        audio_fn, audio_fid, audio_orig = pick_audio_for_task(conn, chosen_task["id"], user_id)
         conn.execute(
             """
-            INSERT INTO daily_quest_items (quest_id, category_id, category_name, task_id, task_title, status)
-            VALUES (?, ?, ?, ?, ?, 'pending')
+            INSERT INTO daily_quest_items (
+                quest_id, category_id, category_name, task_id, task_title, status, audio_filename, audio_file_id, audio_original_name
+            )
+            VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?)
             """,
-            (quest_id, cat["id"], cat["name"], chosen_task["id"], chosen_task["title"]),
+            (quest_id, cat["id"], cat["name"], chosen_task["id"], chosen_task["title"], audio_fn, audio_fid, audio_orig),
         )
 
     quest = conn.execute("SELECT * FROM daily_quests WHERE id = ?", (quest_id,)).fetchone()
@@ -784,6 +847,37 @@ class TelegramClient:
         payload: dict[str, Any] = {"chat_id": str(chat_id), "video_note": file_id}
         return await self.call("sendVideoNote", json_body=payload)
 
+    async def send_audio_file(
+        self,
+        chat_id: str | int,
+        file_path: Path,
+        caption: str = "",
+        title: str = "",
+        filename: str = "",
+    ) -> dict[str, Any]:
+        data: dict[str, Any] = {"chat_id": str(chat_id)}
+        if caption:
+            data["caption"] = caption
+        if title:
+            data["title"] = title
+        upload_name = filename or file_path.name
+        with file_path.open("rb") as fh:
+            return await self.call("sendAudio", data=data, files={"audio": (upload_name, fh)})
+
+    async def send_audio_id(
+        self,
+        chat_id: str | int,
+        file_id: str,
+        caption: str = "",
+        title: str = "",
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"chat_id": str(chat_id), "audio": file_id}
+        if caption:
+            payload["caption"] = caption
+        if title:
+            payload["title"] = title
+        return await self.call("sendAudio", json_body=payload)
+
     async def send_media_group_files(
         self, chat_id: str | int, file_paths: list[Path], caption: str = ""
     ) -> list[dict[str, Any]]:
@@ -1036,14 +1130,20 @@ def build_verify_submenu_markup(
                 continue
             prefix = "✨ " if item["is_bonus"] else ("📌 " if item["is_custom"] else "")
             suffix = " (⏳ Pending)" if item["status"] == "submitted" else ""
-            rows.append(
-                [
+            row_btns = [
+                {
+                    "text": f"{prefix}Verify {item['category_name']}{suffix}",
+                    "callback_data": f"action:verify_task:{item['id']}",
+                }
+            ]
+            if (("audio_file_id" in item.keys() and (item["audio_file_id"] or "").strip()) or ("audio_filename" in item.keys() and (item["audio_filename"] or "").strip())):
+                row_btns.append(
                     {
-                        "text": f"{prefix}Verify {item['category_name']}{suffix}",
-                        "callback_data": f"action:verify_task:{item['id']}",
+                        "text": "🎧 Audio",
+                        "callback_data": f"action:play_audio:{item['id']}",
                     }
-                ]
-            )
+                )
+            rows.append(row_btns)
         regular_items = [it for it in items if not it["is_bonus"] and not it["is_custom"]]
         if regular_items and all(it["status"] == "approved" for it in regular_items):
             rows.append([{"text": "✨ Get a Bonus Task", "callback_data": "action:claim_bonus_task"}])
@@ -1518,7 +1618,12 @@ async def handle_callback_query(
                 FROM quest_tasks t
                 JOIN quest_categories c ON c.id = t.category_id
                 WHERE t.active = 1 AND c.active = 1
-                """
+                  AND NOT EXISTS (
+                      SELECT 1 FROM user_excluded_quest_categories x
+                      WHERE x.telegram_user_id = ? AND x.category_id = c.id
+                  )
+                """,
+                (user_id,),
             ).fetchall()
             # Prefer a category not yet assigned today; fallback to any unused task
             unused_cat_tasks = [c for c in candidates if int(c["category_id"]) not in used_cat_ids]
@@ -1532,12 +1637,15 @@ async def handle_callback_query(
                 )
                 return
             pick = random.choice(pool)
+            bonus_afn, bonus_afid, bonus_aorig = pick_audio_for_task(conn, pick["task_id"], user_id)
             conn.execute(
                 """
-                INSERT INTO daily_quest_items (quest_id, category_id, category_name, task_id, task_title, status, is_bonus, is_custom)
-                VALUES (?, ?, ?, ?, ?, 'pending', 1, 0)
+                INSERT INTO daily_quest_items (
+                    quest_id, category_id, category_name, task_id, task_title, status, is_bonus, is_custom, audio_filename, audio_file_id, audio_original_name
+                )
+                VALUES (?, ?, ?, ?, ?, 'pending', 1, 0, ?, ?, ?)
                 """,
-                (quest["id"], pick["category_id"], pick["category_name"], pick["task_id"], pick["task_title"]),
+                (quest["id"], pick["category_id"], pick["category_name"], pick["task_id"], pick["task_title"], bonus_afn, bonus_afid, bonus_aorig),
             )
             _, updated_items = get_active_quest_items(conn, user_id)
             verify_markup = build_verify_submenu_markup(conn, user_id)
@@ -1547,6 +1655,24 @@ async def handle_callback_query(
             f"✨ Bonus Task Added!\n[{pick['category_name']}] {pick['task_title']}\n\n" + format_tasks_submenu_text(updated_items),
             reply_markup=verify_markup,
         )
+        try:
+            if bonus_afid:
+                await client.send_audio_id(
+                    chat_id,
+                    bonus_afid,
+                    caption=f"🎧 [{pick['category_name']}] {pick['task_title']}",
+                    title=Path(bonus_aorig or "Audio").stem,
+                )
+            elif bonus_afn and (AUDIO_DIR / bonus_afn).exists():
+                await client.send_audio_file(
+                    chat_id,
+                    AUDIO_DIR / bonus_afn,
+                    caption=f"🎧 [{pick['category_name']}] {pick['task_title']}",
+                    title=Path(bonus_aorig or bonus_afn).stem,
+                    filename=bonus_aorig or bonus_afn,
+                )
+        except Exception as exc:
+            logger.error("Failed sending bonus quest audio to user %s: %s", user_id, exc)
         if ADMIN_CHAT_ID and str(chat_id) != ADMIN_CHAT_ID:
             handle = f" (@{username})" if username else ""
             try:
@@ -1591,6 +1717,58 @@ async def handle_callback_query(
         await client.send_text(
             chat_id,
             f"Ready for your verification picture! Send the photo now — it stays private and earns +{v_pts} pt{'s' if v_pts != 1 else ''} once approved. (Send /cancel to cancel.)",
+        )
+        return
+
+    if data == "action:done_audio_capture":
+        with get_db() as conn:
+            conn.execute("DELETE FROM bot_state WHERE key = 'admin_audio_capture'")
+        await client.answer_callback_query(cb_id, text="Finished adding audio!")
+        await client.send_text(chat_id, "✅ Done capturing audio files.")
+        return
+
+    if data.startswith("action:play_audio:"):
+        try:
+            quest_item_id = int(data.split(":", 2)[2])
+        except (IndexError, ValueError):
+            await client.answer_callback_query(cb_id, text="Invalid audio item.", show_alert=True)
+            return
+        with get_db() as conn:
+            item = conn.execute(
+                """
+                SELECT qi.*, dq.telegram_user_id
+                FROM daily_quest_items qi
+                JOIN daily_quests dq ON dq.id = qi.quest_id
+                WHERE qi.id = ?
+                """,
+                (quest_item_id,),
+            ).fetchone()
+        afid = (item["audio_file_id"] or "").strip() if (item and "audio_file_id" in item.keys()) else ""
+        afn = (item["audio_filename"] or "").strip() if (item and "audio_filename" in item.keys()) else ""
+        if not item or str(item["telegram_user_id"]) != user_id or (not afid and not afn):
+            await client.answer_callback_query(cb_id, text="Audio file not found.", show_alert=True)
+            return
+        aorig = (item["audio_original_name"] or afn or "Audio")
+        if afid:
+            await client.answer_callback_query(cb_id, text="Sending audio...")
+            await client.send_audio_id(
+                chat_id,
+                afid,
+                caption=f"🎧 [{item['category_name']}] {item['task_title']}",
+                title=Path(aorig).stem,
+            )
+            return
+        apath = AUDIO_DIR / afn
+        if not apath.exists():
+            await client.answer_callback_query(cb_id, text="Audio file missing on server.", show_alert=True)
+            return
+        await client.answer_callback_query(cb_id, text="Sending audio...")
+        await client.send_audio_file(
+            chat_id,
+            apath,
+            caption=f"🎧 [{item['category_name']}] {item['task_title']}",
+            title=Path(aorig).stem,
+            filename=aorig,
         )
         return
 
@@ -2195,6 +2373,44 @@ async def handle_telegram_update(update: dict[str, Any], client: TelegramClient)
         await client.send_text(chat_id, "\n".join(lines))
         return
 
+    # Admin zero-storage Telegram audio capture for quest tasks
+    admin_audio_obj = (
+        message.get("audio")
+        or message.get("voice")
+        or (message.get("document") if str((message.get("document") or {}).get("mime_type", "")).startswith("audio/") else None)
+    )
+    if admin_audio_obj and (not ADMIN_CHAT_ID or str(chat_id) == ADMIN_CHAT_ID or user_id == ADMIN_CHAT_ID):
+        with get_db() as conn:
+            cap_row = conn.execute("SELECT value FROM bot_state WHERE key = 'admin_audio_capture'").fetchone()
+            if cap_row and cap_row["value"]:
+                try:
+                    cap_info = json.loads(cap_row["value"])
+                except Exception:
+                    cap_info = None
+                if cap_info and cap_info.get("task_id"):
+                    afid = admin_audio_obj["file_id"]
+                    orig_name = (
+                        admin_audio_obj.get("file_name")
+                        or admin_audio_obj.get("title")
+                        or (f"voice_{int(time.time())}.ogg" if message.get("voice") else f"audio_{int(time.time())}.mp3")
+                    )
+                    target_uid = str(cap_info.get("telegram_user_id") or "").strip()
+                    conn.execute(
+                        """
+                        INSERT INTO quest_task_audio (task_id, telegram_user_id, local_filename, telegram_file_id, original_name, created_at)
+                        VALUES (?, ?, '', ?, ?, ?)
+                        """,
+                        (int(cap_info["task_id"]), target_uid, afid, orig_name, utc_now_iso()),
+                    )
+                    target_label = cap_info.get("target_label") or "🎲 Random Pool (All Users)"
+                    task_label = cap_info.get("task_title") or f"Task #{cap_info['task_id']}"
+                    await client.send_text(
+                        chat_id,
+                        f"🎧 Saved '{orig_name}' to {task_label} ({target_label}) — stored on Telegram (0 bytes on Railway)!\n\nSend another audio file to add more, or tap Done when finished.",
+                        reply_markup={"inline_keyboard": [[{"text": "✅ Done Adding Audio", "callback_data": "action:done_audio_capture"}]]},
+                    )
+                    return
+
     file_id = None
     file_unique_id = None
     is_video = False
@@ -2510,6 +2726,28 @@ async def send_quest_to_user(
     )
     if client.configured and chat_id:
         await client.send_text(chat_id, "\n".join(lines), reply_markup=markup)
+        for it in items:
+            afid = (it["audio_file_id"] or "").strip() if "audio_file_id" in it.keys() else ""
+            afn = (it["audio_filename"] or "").strip() if "audio_filename" in it.keys() else ""
+            aorig = (it["audio_original_name"] or afn or "Audio") if "audio_original_name" in it.keys() else (afn or "Audio")
+            try:
+                if afid:
+                    await client.send_audio_id(
+                        chat_id,
+                        afid,
+                        caption=f"🎧 [{it['category_name']}] {it['task_title']}",
+                        title=Path(aorig).stem,
+                    )
+                elif afn and (AUDIO_DIR / afn).exists():
+                    await client.send_audio_file(
+                        chat_id,
+                        AUDIO_DIR / afn,
+                        caption=f"🎧 [{it['category_name']}] {it['task_title']}",
+                        title=Path(aorig).stem,
+                        filename=aorig,
+                    )
+            except Exception as exc:
+                logger.error("Failed sending quest audio to user %s: %s", uid, exc)
         if ADMIN_CHAT_ID and str(chat_id) != ADMIN_CHAT_ID:
             u_name = user_row["display_name"] if "display_name" in user_row.keys() else uid
             u_handle = f" (@{user_row['username']})" if ("username" in user_row.keys() and user_row["username"]) else ""
@@ -3263,6 +3501,11 @@ def api_list_users():
             int(r["id"]): r["title"]
             for r in conn.execute("SELECT id, title FROM rewards").fetchall()
         }
+        excluded_cats_by_user: dict[str, list[int]] = {}
+        for xrow in conn.execute(
+            "SELECT telegram_user_id, category_id FROM user_excluded_quest_categories ORDER BY category_id ASC"
+        ).fetchall():
+            excluded_cats_by_user.setdefault(xrow["telegram_user_id"], []).append(int(xrow["category_id"]))
     result = []
     for u in users:
         choice_titles = []
@@ -3284,6 +3527,7 @@ def api_list_users():
                 "sent_today_count": u["sent_today_count"],
                 "current_choices": choice_titles,
                 "quests_enabled": bool(u["quests_enabled"]),
+                "excluded_quest_category_ids": excluded_cats_by_user.get(u["telegram_user_id"], []),
                 "quest_streak": int(u["quest_streak"]),
                 "best_quest_streak": int(u["best_quest_streak"]),
                 "last_completed_quest_date": u["last_completed_quest_date"],
@@ -3535,14 +3779,62 @@ def api_toggle_user_quests(telegram_user_id: str, req: UserQuestToggle):
     return {"telegram_user_id": telegram_user_id, "quests_enabled": req.enabled}
 
 
+class UserExcludedCategoriesUpdate(BaseModel):
+    category_ids: list[int] = []
+
+
+@app.put("/api/users/{telegram_user_id}/quests/excluded-categories")
+def api_set_user_excluded_quest_categories(telegram_user_id: str, req: UserExcludedCategoriesUpdate):
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT telegram_user_id FROM users WHERE telegram_user_id = ?", (telegram_user_id,)
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="User not found")
+        valid_ids = {
+            int(r["id"])
+            for r in conn.execute("SELECT id FROM quest_categories").fetchall()
+        }
+        cleaned = sorted({int(cid) for cid in req.category_ids if int(cid) in valid_ids})
+        now_iso = utc_now_iso()
+        conn.execute(
+            "DELETE FROM user_excluded_quest_categories WHERE telegram_user_id = ?",
+            (telegram_user_id,),
+        )
+        for cid in cleaned:
+            conn.execute(
+                "INSERT INTO user_excluded_quest_categories (telegram_user_id, category_id, created_at) VALUES (?, ?, ?)",
+                (telegram_user_id, cid, now_iso),
+            )
+    return {
+        "telegram_user_id": telegram_user_id,
+        "excluded_quest_category_ids": cleaned,
+    }
+
+
 @app.get("/api/quest-categories")
 def api_list_quest_categories():
     with get_db() as conn:
         cats = conn.execute("SELECT * FROM quest_categories ORDER BY id ASC").fetchall()
         tasks = conn.execute("SELECT * FROM quest_tasks ORDER BY id ASC").fetchall()
+        af_rows = conn.execute(
+            """
+            SELECT a.id, a.task_id, a.telegram_user_id, a.original_name, a.created_at,
+                   CASE WHEN COALESCE(a.telegram_file_id, '') != '' THEN 1 ELSE 0 END AS stored_on_telegram,
+                   COALESCE(u.display_name, '') AS user_display_name
+            FROM quest_task_audio a
+            LEFT JOIN users u ON u.telegram_user_id = a.telegram_user_id
+            ORDER BY a.telegram_user_id ASC, a.id ASC
+            """
+        ).fetchall()
+    audio_by_task: dict[int, list[dict[str, Any]]] = {}
+    for af in af_rows:
+        audio_by_task.setdefault(int(af["task_id"]), []).append(dict(af))
     by_cat: dict[int, list[dict[str, Any]]] = {}
     for t in tasks:
-        by_cat.setdefault(int(t["category_id"]), []).append(dict(t))
+        td = dict(t)
+        td["audio_files"] = audio_by_task.get(int(t["id"]), [])
+        by_cat.setdefault(int(t["category_id"]), []).append(td)
     return [
         {
             "id": c["id"],
@@ -3593,6 +3885,7 @@ def api_delete_quest_category(category_id: int):
         row = conn.execute("SELECT id FROM quest_categories WHERE id = ?", (category_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Category not found")
+        conn.execute("DELETE FROM user_excluded_quest_categories WHERE category_id = ?", (category_id,))
         conn.execute("DELETE FROM quest_categories WHERE id = ?", (category_id,))
     return {"deleted": category_id}
 
@@ -3615,6 +3908,108 @@ def api_add_quest_tasks(category_id: int, req: QuestTaskCreate):
             )
             created.append({"id": cur.lastrowid, "category_id": category_id, "title": line, "active": 1, "created_at": now})
     return created
+
+
+class TelegramAudioCaptureRequest(BaseModel):
+    telegram_user_id: str = ""
+
+
+@app.post("/api/quest-tasks/{task_id}/audio/telegram-capture")
+async def api_start_telegram_audio_capture(task_id: int, req: TelegramAudioCaptureRequest):
+    if not ADMIN_CHAT_ID:
+        raise HTTPException(status_code=400, detail="ADMIN_CHAT_ID is not configured in Railway.")
+    target_uid = (req.telegram_user_id or "").strip()
+    with get_db() as conn:
+        trow = conn.execute(
+            """
+            SELECT t.id, t.title, c.name AS category_name
+            FROM quest_tasks t
+            JOIN quest_categories c ON c.id = t.category_id
+            WHERE t.id = ?
+            """,
+            (task_id,),
+        ).fetchone()
+        if not trow:
+            raise HTTPException(status_code=404, detail="Quest task not found")
+        target_label = "🎲 Random Pool (All Users)"
+        if target_uid:
+            urow = conn.execute(
+                "SELECT display_name FROM users WHERE telegram_user_id = ?", (target_uid,)
+            ).fetchone()
+            target_label = f"👤 {urow['display_name'] if urow else target_uid}"
+        cap_payload = json.dumps(
+            {
+                "task_id": task_id,
+                "task_title": f"[{trow['category_name']}] {trow['title']}",
+                "telegram_user_id": target_uid,
+                "target_label": target_label,
+            }
+        )
+        conn.execute(
+            "INSERT INTO bot_state(key, value) VALUES('admin_audio_capture', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (cap_payload,),
+        )
+    if tg_client.configured:
+        await tg_client.send_text(
+            ADMIN_CHAT_ID,
+            f"🎧 Ready to save audio for [{trow['category_name']}] {trow['title']}\n"
+            f"Target: {target_label}\n\n"
+            f"Send one or more audio files right here in Telegram — they stay on Telegram's servers (0 bytes on Railway). Tap Done when finished:",
+            reply_markup={"inline_keyboard": [[{"text": "✅ Done Adding Audio", "callback_data": "action:done_audio_capture"}]]},
+        )
+    return {"status": "listening", "task_id": task_id, "target_label": target_label}
+
+
+@app.post("/api/quest-tasks/{task_id}/audio")
+async def api_upload_quest_task_audio(
+    task_id: int,
+    file: UploadFile = File(...),
+    telegram_user_id: str = Form(""),
+):
+    with get_db() as conn:
+        trow = conn.execute("SELECT id FROM quest_tasks WHERE id = ?", (task_id,)).fetchone()
+        if not trow:
+            raise HTTPException(status_code=404, detail="Quest task not found")
+    raw_name = Path(file.filename or "audio.mp3").name
+    ext = Path(raw_name).suffix.lower() or ".mp3"
+    if ext not in {".mp3", ".m4a", ".ogg", ".wav", ".aac", ".flac", ".opus", ".mp4"}:
+        raise HTTPException(status_code=400, detail="Unsupported audio format (use mp3, m4a, ogg, wav, aac, opus)")
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="Empty audio file")
+    if len(content) > 50 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="Audio file exceeds Telegram's 50 MB limit")
+    local_name = f"task_{task_id}_{uuid.uuid4().hex[:12]}{ext}"
+    (AUDIO_DIR / local_name).write_bytes(content)
+    uid = (telegram_user_id or "").strip()
+    now = utc_now_iso()
+    with get_db() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO quest_task_audio (task_id, telegram_user_id, local_filename, original_name, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (task_id, uid, local_name, raw_name, now),
+        )
+        aid = cur.lastrowid
+    return {"id": aid, "task_id": task_id, "telegram_user_id": uid, "original_name": raw_name}
+
+
+@app.delete("/api/quest-task-audio/{audio_id}")
+def api_delete_quest_task_audio(audio_id: int):
+    with get_db() as conn:
+        row = conn.execute("SELECT local_filename FROM quest_task_audio WHERE id = ?", (audio_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Audio file not found")
+        conn.execute("DELETE FROM quest_task_audio WHERE id = ?", (audio_id,))
+    if row["local_filename"]:
+        try:
+            p = AUDIO_DIR / row["local_filename"]
+            if p.exists():
+                p.unlink()
+        except Exception:
+            pass
+    return {"deleted": audio_id}
 
 
 @app.delete("/api/quest-tasks/{task_id}")
