@@ -370,6 +370,8 @@ def init_db() -> None:
             conn.execute("ALTER TABLE users ADD COLUMN lockbox_client_id TEXT DEFAULT ''")
         if "lockbox_client_secret" not in user_cols:
             conn.execute("ALTER TABLE users ADD COLUMN lockbox_client_secret TEXT DEFAULT ''")
+        if "pending_clothing_selection_at" not in user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN pending_clothing_selection_at TEXT")
 
         dqi_cols = {r[1] for r in conn.execute("PRAGMA table_info(daily_quest_items)").fetchall()}
         if "is_bonus" not in dqi_cols:
@@ -1155,13 +1157,34 @@ def build_verify_submenu_markup(
     return {"inline_keyboard": rows}
 
 
-def build_clothing_submenu_markup() -> dict[str, Any]:
-    return {
-        "inline_keyboard": [
-            [{"text": "📷 Upload clothing", "callback_data": "action:upload_clothing"}],
-            [{"text": "← Back to Main Menu", "callback_data": "action:menu_main"}],
-        ]
-    }
+def has_pending_clothing_selection(
+    conn: Optional[sqlite3.Connection], user_id: Optional[str]
+) -> bool:
+    if not user_id:
+        return False
+
+    def _check(c: sqlite3.Connection) -> bool:
+        row = c.execute(
+            "SELECT pending_clothing_selection_at FROM users WHERE telegram_user_id = ?",
+            (user_id,),
+        ).fetchone()
+        return bool(row and (row["pending_clothing_selection_at"] or "").strip())
+
+    if conn is not None:
+        return _check(conn)
+    with get_db() as tmp_conn:
+        return _check(tmp_conn)
+
+
+def build_clothing_submenu_markup(
+    conn: Optional[sqlite3.Connection] = None, user_id: Optional[str] = None
+) -> dict[str, Any]:
+    rows: list[list[dict[str, str]]] = []
+    if has_pending_clothing_selection(conn, user_id):
+        rows.append([{"text": "📸 Verify Clothing Selection", "callback_data": "action:upload_clothing_selection_verify"}])
+    rows.append([{"text": "📷 Upload clothing", "callback_data": "action:upload_clothing"}])
+    rows.append([{"text": "← Back to Main Menu", "callback_data": "action:menu_main"}])
+    return {"inline_keyboard": rows}
 
 
 def format_tasks_submenu_text(items: list[sqlite3.Row]) -> str:
@@ -1211,12 +1234,17 @@ def build_main_menu_markup(
         if remaining_count > 0
         else "📋 Tasks"
     )
-    rows: list[list[dict[str, str]]] = [
-        [{"text": tasks_label, "callback_data": "action:menu_tasks"}],
-        [{"text": "👗 Clothing Wardrobe", "callback_data": "action:menu_clothing"}],
-        [{"text": "Select a Reward (3 Random Choices)", "callback_data": "action:rewards"}],
-        [{"text": "Points History", "callback_data": "action:history"}],
-    ]
+    rows: list[list[dict[str, str]]] = []
+    if has_pending_clothing_selection(conn, user_id):
+        rows.append([{"text": "📸 Verify Clothing Selection", "callback_data": "action:upload_clothing_selection_verify"}])
+    rows.extend(
+        [
+            [{"text": tasks_label, "callback_data": "action:menu_tasks"}],
+            [{"text": "👗 Clothing Wardrobe", "callback_data": "action:menu_clothing"}],
+            [{"text": "Select a Reward (3 Random Choices)", "callback_data": "action:rewards"}],
+            [{"text": "Points History", "callback_data": "action:history"}],
+        ]
+    )
     if user_id:
         def _has_lockbox(c: sqlite3.Connection) -> bool:
             u_row = c.execute(
@@ -1398,14 +1426,18 @@ async def review_submission(
         admin_bonus_note = ""
 
         if approve:
-            reason_label = f"Approved {cat_name} task" if sub_type == "quest_task" and cat_name else f"Approved {sub_type} picture"
+            reason_label = (
+                f"Approved {cat_name} task"
+                if sub_type == "quest_task" and cat_name
+                else ("Approved clothing selection verification" if sub_type == "clothing_selection" else f"Approved {sub_type} picture")
+            )
             new_balance = adjust_user_points(conn, uid, pts, reason_label)
             conn.execute(
                 "UPDATE submissions SET status = 'approved', points_awarded = ? WHERE id = ?",
                 (pts, submission_id),
             )
             praise_prefix = ""
-            if sub_type in ("verification", "quest_task"):
+            if sub_type in ("verification", "quest_task", "clothing_selection"):
                 praise_rows = conn.execute("SELECT phrase FROM praise_phrases").fetchall()
                 if praise_rows:
                     praise_prefix = f"{random.choice(praise_rows)['phrase']}\n\n"
@@ -1499,7 +1531,11 @@ async def review_submission(
             label_text = (
                 f"{cat_name} task ({task_title})"
                 if sub_type == "quest_task" and cat_name
-                else ("verification picture" if sub_type == "verification" else f"{sub_type} picture")
+                else (
+                    "clothing selection verification picture"
+                    if sub_type == "clothing_selection"
+                    else ("verification picture" if sub_type == "verification" else f"{sub_type} picture")
+                )
             )
             user_msg = (
                 f"{praise_prefix}Your {label_text} was approved! "
@@ -1529,7 +1565,16 @@ async def review_submission(
                     "UPDATE daily_quest_items SET status = 'pending', submission_id = NULL, submitted_at = NULL WHERE id = ?",
                     (quest_item_id,),
                 )
-            label_text = f"{cat_name} task" if sub_type == "quest_task" and cat_name else f"{sub_type} picture"
+            elif sub_type == "clothing_selection":
+                conn.execute(
+                    "UPDATE users SET pending_clothing_selection_at = ?, updated_at = ? WHERE telegram_user_id = ?",
+                    (utc_now_iso(), utc_now_iso(), uid),
+                )
+            label_text = (
+                f"{cat_name} task"
+                if sub_type == "quest_task" and cat_name
+                else ("clothing selection verification picture" if sub_type == "clothing_selection" else f"{sub_type} picture")
+            )
             user_msg = f"Your {label_text} wasn't approved this time, so no points were awarded. You can submit another photo if you'd like!"
             result = {
                 "id": submission_id,
@@ -1688,11 +1733,39 @@ async def handle_callback_query(
         return
 
     if data == "action:menu_clothing":
+        with get_db() as conn:
+            has_sel = has_pending_clothing_selection(conn, user_id)
+            clothing_markup = build_clothing_submenu_markup(conn, user_id)
+        if has_sel:
+            wardrobe_text = (
+                "👗 Clothing Wardrobe\n\n"
+                "• Tap 📸 Verify Clothing Selection to submit proof of your selected outfit.\n"
+                "• Tap 📷 Upload clothing ONLY to add a new item to your clothing album (NOT sent for verification or points)."
+            )
+        else:
+            wardrobe_text = (
+                "👗 Clothing Wardrobe\n\n"
+                "Photos uploaded here go straight into your clothing album (they are NOT sent for verification or points)."
+            )
         await client.answer_callback_query(cb_id)
         await client.send_text(
             chat_id,
-            "👗 Clothing Wardrobe\n\nPhotos uploaded here go straight into your clothing album (they are NOT sent for verification or points).",
-            reply_markup=build_clothing_submenu_markup(),
+            wardrobe_text,
+            reply_markup=clothing_markup,
+        )
+        return
+
+    if data == "action:upload_clothing_selection_verify":
+        with get_db() as conn:
+            conn.execute(
+                "UPDATE users SET pending_upload_mode = 'clothing_selection_verification', updated_at = ? WHERE telegram_user_id = ?",
+                (utc_now_iso(), user_id),
+            )
+        v_pts = settings.get("verification_points", 1)
+        await client.answer_callback_query(cb_id)
+        await client.send_text(
+            chat_id,
+            f"Ready for your clothing selection verification picture! Send the photo now — it stays private, will NOT be added to your clothing album, and earns +{v_pts} pt{'s' if v_pts != 1 else ''} once approved. (Send /cancel to cancel.)",
         )
         return
 
@@ -2567,7 +2640,9 @@ async def handle_telegram_update(update: dict[str, Any], client: TelegramClient)
         )
         return
 
-    if upload_mode == "verification":
+    if upload_mode in ("verification", "clothing_selection_verification"):
+        is_clothing_sel = upload_mode == "clothing_selection_verification"
+        sub_type_val = "clothing_selection" if is_clothing_sel else "verification"
         local_filename = await client.download_file(file_id, UPLOADS_DIR)
         pts = settings.get("verification_points", 1)
         now = utc_now_iso()
@@ -2575,21 +2650,28 @@ async def handle_telegram_update(update: dict[str, Any], client: TelegramClient)
             cur = conn.execute(
                 """
                 INSERT INTO submissions (telegram_user_id, submission_type, local_filename, caption, points_awarded, pending_points, status, created_at)
-                VALUES (?, 'verification', ?, ?, 0, ?, 'pending', ?)
+                VALUES (?, ?, ?, ?, 0, ?, 'pending', ?)
                 """,
-                (user_id, local_filename, caption, pts, now),
+                (user_id, sub_type_val, local_filename, caption, pts, now),
             )
             sub_id = cur.lastrowid
-            conn.execute(
-                "UPDATE users SET pending_upload_mode = NULL, updated_at = ? WHERE telegram_user_id = ?",
-                (now, user_id),
-            )
+            if is_clothing_sel:
+                conn.execute(
+                    "UPDATE users SET pending_upload_mode = NULL, pending_clothing_selection_at = NULL, updated_at = ? WHERE telegram_user_id = ?",
+                    (now, user_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE users SET pending_upload_mode = NULL, updated_at = ? WHERE telegram_user_id = ?",
+                    (now, user_id),
+                )
             menu_markup = build_main_menu_markup(conn, user_id)
 
         if ADMIN_CHAT_ID:
             handle = f" (@{username})" if username else ""
+            header_label = "Clothing selection verification" if is_clothing_sel else "Verification picture"
             admin_cap = (
-                f"Verification picture from {full_name}{handle}\n"
+                f"{header_label} from {full_name}{handle}\n"
                 f"Pending approval (+{pts} pt{'s' if pts != 1 else ''}):"
             )
             if caption:
@@ -2604,9 +2686,10 @@ async def handle_telegram_update(update: dict[str, Any], client: TelegramClient)
             except Exception as exc:
                 logger.error("Failed to forward verification photo to ADMIN_CHAT_ID: %s", exc)
 
+        confirm_label = "Clothing selection verification picture" if is_clothing_sel else "Verification picture"
         await client.send_text(
             chat_id,
-            f"Verification picture received and sent to the admin for approval! You'll earn +{pts} pt{'s' if pts != 1 else ''} once approved.",
+            f"{confirm_label} received and sent to the admin for approval! You'll earn +{pts} pt{'s' if pts != 1 else ''} once approved.",
             reply_markup=menu_markup,
         )
         return
@@ -3222,6 +3305,29 @@ async def api_send_photos(req: SendRequest):
                 """,
                 (pid, now_iso, today, req.caption, dest_chat_id),
             )
+        if req.recipient_user_id:
+            conn.execute(
+                "UPDATE users SET pending_clothing_selection_at = ?, updated_at = ? WHERE telegram_user_id = ?",
+                (now_iso, now_iso, req.recipient_user_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE users SET pending_clothing_selection_at = ?, updated_at = ? WHERE chat_id = ?",
+                (now_iso, now_iso, dest_chat_id),
+            )
+
+    try:
+        await tg_client.send_text(
+            dest_chat_id,
+            "👗 Your clothing selection is ready! When you're dressed, tap the button below to upload your verification picture (please don't use Upload clothing).",
+            reply_markup={
+                "inline_keyboard": [
+                    [{"text": "📸 Verify Clothing Selection", "callback_data": "action:upload_clothing_selection_verify"}],
+                ]
+            },
+        )
+    except Exception as exc:
+        logger.warning("Failed to send clothing selection verify prompt to %s: %s", dest_chat_id, exc)
 
     return {"sent_count": len(unique_ids), "recipient": recipient_name, "selected_at": now_iso}
 
