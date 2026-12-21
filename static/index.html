@@ -1155,7 +1155,7 @@
         const isQuestTask = s.submission_type === "quest_task";
         const typeLabel = isQuestTask
           ? (s.category_name || "Quest Task")
-          : (s.submission_type === "verification" ? "Verification picture" : s.submission_type);
+          : (s.submission_type === "clothing_selection" ? "Clothing Selection" : (s.submission_type === "verification" ? "Verification picture" : s.submission_type));
         const statusTag = isPending
           ? `<span class="tag rarity-rare">Pending</span>`
           : isRejected
@@ -1180,7 +1180,7 @@
             ${s.url ? `<img src="${s.url}" alt="" />` : `<div style="width:52px; height:52px; border-radius:8px; background:var(--bg); border:1px solid var(--border); display:flex; align-items:center; justify-content:center; font-size:20px; flex-shrink:0;" title="Video sent in Telegram (not stored)">🎬</div>`}
             <div>
               <strong>${escapeHtml(s.display_name)}</strong>
-              <span class="tag ${isQuestTask ? "rarity-uncommon" : (s.submission_type === "verification" ? "verify" : "never")}">${escapeHtml(typeLabel)}</span>
+              <span class="tag ${isQuestTask ? "rarity-uncommon" : ((s.submission_type === "verification" || s.submission_type === "clothing_selection") ? "verify" : "never")}">${escapeHtml(typeLabel)}</span>
               ${statusTag}
               ${isQuestTask && s.task_title ? `<div style="font-size:13px; margin-top:2px;">${escapeHtml(s.task_title)}</div>` : ""}
               <div class="last-sent">${formatDateTime(s.created_at)}${s.caption ? " • " + escapeHtml(s.caption) : ""}</div>
