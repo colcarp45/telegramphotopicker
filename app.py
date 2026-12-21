@@ -832,20 +832,23 @@ class TelegramClient:
         caption: str = "",
         reply_markup: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
-        payload: dict[str, Any] = {"chat_id": str(chat_id), "video": file_id}
+        data: dict[str, Any] = {"chat_id": str(chat_id), "video": file_id}
         if caption:
-            payload["caption"] = caption
+            data["caption"] = caption
         if reply_markup is not None:
-            payload["reply_markup"] = reply_markup
-        return await self.call("sendVideo", json_body=payload)
+            data["reply_markup"] = json.dumps(reply_markup)
+        return await self.call("sendVideo", data=data)
 
     async def send_video_note_id(
         self,
         chat_id: str | int,
         file_id: str,
+        reply_markup: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
-        payload: dict[str, Any] = {"chat_id": str(chat_id), "video_note": file_id}
-        return await self.call("sendVideoNote", json_body=payload)
+        data: dict[str, Any] = {"chat_id": str(chat_id), "video_note": file_id}
+        if reply_markup is not None:
+            data["reply_markup"] = json.dumps(reply_markup)
+        return await self.call("sendVideoNote", data=data)
 
     async def send_audio_file(
         self,
@@ -871,12 +874,12 @@ class TelegramClient:
         caption: str = "",
         title: str = "",
     ) -> dict[str, Any]:
-        payload: dict[str, Any] = {"chat_id": str(chat_id), "audio": file_id}
+        data: dict[str, Any] = {"chat_id": str(chat_id), "audio": file_id}
         if caption:
-            payload["caption"] = caption
+            data["caption"] = caption
         if title:
-            payload["title"] = title
-        return await self.call("sendAudio", json_body=payload)
+            data["title"] = title
+        return await self.call("sendAudio", data=data)
 
     async def send_media_group_files(
         self, chat_id: str | int, file_paths: list[Path], caption: str = ""
