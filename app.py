@@ -100,15 +100,35 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+DEFAULT_USER_TIMEZONE = "America/New_York"
+
+
 def get_eastern_tz():
     try:
-        return ZoneInfo("America/New_York")
+        return ZoneInfo(DEFAULT_USER_TIMEZONE)
     except Exception:
         return timezone(timedelta(hours=-5))
 
 
+def get_user_tz(tz_name: Optional[str] = None):
+    cleaned = (tz_name or "").strip()
+    if cleaned:
+        try:
+            return ZoneInfo(cleaned)
+        except Exception:
+            pass
+    return get_eastern_tz()
+
+
 def now_eastern() -> datetime:
     return datetime.now(get_eastern_tz())
+
+
+def now_for_user(tz_name: Optional[str] = None, ref_dt: Optional[datetime] = None) -> datetime:
+    tz = get_user_tz(tz_name)
+    if ref_dt is not None:
+        return ref_dt.astimezone(tz)
+    return datetime.now(tz)
 
 
 def today_eastern_str(ref_dt: Optional[datetime] = None) -> str:
@@ -116,15 +136,27 @@ def today_eastern_str(ref_dt: Optional[datetime] = None) -> str:
     return dt.strftime("%Y-%m-%d")
 
 
-def quest_window_for_date(quest_date_str: str, send_hour: int = 6) -> tuple[str, str]:
-    tz = get_eastern_tz()
+def current_quest_date_str(
+    send_hour: int = 6, ref_dt: Optional[datetime] = None, tz_name: Optional[str] = None
+) -> str:
+    """Return the active quest date (YYYY-MM-DD) for the current 24h cycle anchored at send_hour in the user's timezone."""
+    dt = now_for_user(tz_name, ref_dt) if tz_name else (ref_dt or now_eastern())
+    if dt.hour < send_hour:
+        dt = dt - timedelta(days=1)
+    return dt.strftime("%Y-%m-%d")
+
+
+def quest_window_for_date(
+    quest_date_str: str, send_hour: int = 6, tz_name: Optional[str] = None
+) -> tuple[str, str]:
+    tz = get_user_tz(tz_name)
     d = datetime.strptime(quest_date_str, "%Y-%m-%d").date()
-    start_et = datetime(d.year, d.month, d.day, send_hour, 0, 0, tzinfo=tz)
+    start_local = datetime(d.year, d.month, d.day, send_hour, 0, 0, tzinfo=tz)
     next_d = d + timedelta(days=1)
-    end_et = datetime(next_d.year, next_d.month, next_d.day, send_hour, 0, 0, tzinfo=tz)
+    end_local = datetime(next_d.year, next_d.month, next_d.day, send_hour, 0, 0, tzinfo=tz)
     return (
-        start_et.astimezone(timezone.utc).isoformat(timespec="seconds"),
-        end_et.astimezone(timezone.utc).isoformat(timespec="seconds"),
+        start_local.astimezone(timezone.utc).isoformat(timespec="seconds"),
+        end_local.astimezone(timezone.utc).isoformat(timespec="seconds"),
     )
 
 
@@ -315,6 +347,16 @@ def init_db() -> None:
                 FOREIGN KEY (task_id) REFERENCES quest_tasks(id) ON DELETE CASCADE
             );
 
+            CREATE TABLE IF NOT EXISTS admin_review_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                entity_type TEXT NOT NULL,
+                entity_id INTEGER NOT NULL,
+                admin_chat_id TEXT NOT NULL,
+                message_id INTEGER NOT NULL,
+                is_caption INTEGER NOT NULL DEFAULT 0,
+                base_text TEXT NOT NULL DEFAULT ''
+            );
+
             CREATE TABLE IF NOT EXISTS user_excluded_quest_categories (
                 telegram_user_id TEXT NOT NULL,
                 category_id INTEGER NOT NULL,
@@ -335,6 +377,8 @@ def init_db() -> None:
             conn.execute("ALTER TABLE rewards ADD COLUMN rarity TEXT NOT NULL DEFAULT 'basic'")
         if "includes_lockbox_code" not in reward_cols:
             conn.execute("ALTER TABLE rewards ADD COLUMN includes_lockbox_code INTEGER NOT NULL DEFAULT 0")
+        if "grants_streak_freeze" not in reward_cols:
+            conn.execute("ALTER TABLE rewards ADD COLUMN grants_streak_freeze INTEGER NOT NULL DEFAULT 0")
 
         photo_cols = {r[1] for r in conn.execute("PRAGMA table_info(photos)").fetchall()}
         if "uploader_user_id" not in photo_cols:
@@ -372,6 +416,16 @@ def init_db() -> None:
             conn.execute("ALTER TABLE users ADD COLUMN lockbox_client_secret TEXT DEFAULT ''")
         if "pending_clothing_selection_at" not in user_cols:
             conn.execute("ALTER TABLE users ADD COLUMN pending_clothing_selection_at TEXT")
+        if "is_admin" not in user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0")
+        if "points_label" not in user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN points_label TEXT NOT NULL DEFAULT ''")
+        if "streak_freezes" not in user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN streak_freezes INTEGER NOT NULL DEFAULT 0")
+        if "clothing_upload_enabled" not in user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN clothing_upload_enabled INTEGER NOT NULL DEFAULT 0")
+        if "timezone" not in user_cols:
+            conn.execute(f"ALTER TABLE users ADD COLUMN timezone TEXT NOT NULL DEFAULT '{DEFAULT_USER_TIMEZONE}'")
 
         dqi_cols = {r[1] for r in conn.execute("PRAGMA table_info(daily_quest_items)").fetchall()}
         if "is_bonus" not in dqi_cols:
@@ -408,6 +462,17 @@ def init_db() -> None:
                     "INSERT INTO rewards (title, description, cost, base_cost, times_redeemed, rarity, active, created_at) VALUES (?, ?, ?, ?, 0, ?, 1, ?)",
                     (title, desc, cost, cost, rarity, now),
                 )
+        has_freeze_reward = conn.execute(
+            "SELECT 1 FROM rewards WHERE grants_streak_freeze = 1 LIMIT 1"
+        ).fetchone()
+        if not has_freeze_reward:
+            conn.execute(
+                """
+                INSERT INTO rewards (title, description, cost, base_cost, times_redeemed, rarity, includes_lockbox_code, grants_streak_freeze, active, created_at)
+                VALUES ('🧊 Streak Freeze', 'Automatically saves your quest streak if you miss a day', 10, 10, 0, 'basic', 0, 1, 1, ?)
+                """,
+                (utc_now_iso(),),
+            )
 
 
 def get_settings(conn: sqlite3.Connection) -> dict[str, int]:
@@ -429,6 +494,21 @@ def get_text_setting(conn: sqlite3.Connection, key: str) -> str:
     return DEFAULT_TEXT_SETTINGS.get(key, "")
 
 
+def expire_overdue_quests(conn: sqlite3.Connection, now_utc: Optional[str] = None) -> int:
+    """Mark pending items on expired quests (window_end <= now_utc) as 'expired'."""
+    now_iso = now_utc or utc_now_iso()
+    cur = conn.execute(
+        """
+        UPDATE daily_quest_items
+        SET status = 'expired'
+        WHERE status = 'pending'
+          AND quest_id IN (SELECT id FROM daily_quests WHERE window_end <= ?)
+        """,
+        (now_iso,),
+    )
+    return cur.rowcount
+
+
 def get_active_quest_items(
     conn: sqlite3.Connection, user_id: str, now_utc: Optional[str] = None
 ) -> tuple[Optional[sqlite3.Row], list[sqlite3.Row]]:
@@ -436,7 +516,7 @@ def get_active_quest_items(
     quest = conn.execute(
         """
         SELECT * FROM daily_quests
-        WHERE telegram_user_id = ? AND window_end >= ?
+        WHERE telegram_user_id = ? AND window_end > ?
         ORDER BY quest_date DESC, id DESC
         LIMIT 1
         """,
@@ -515,7 +595,9 @@ def create_daily_quest_for_user(
 
     settings = get_settings(conn)
     send_hour = settings.get("quest_send_hour_et", 6)
-    window_start, window_end = quest_window_for_date(quest_date, send_hour=send_hour)
+    tz_row = conn.execute("SELECT timezone FROM users WHERE telegram_user_id = ?", (str(user_id),)).fetchone()
+    user_tz = (tz_row["timezone"] if (tz_row and tz_row["timezone"]) else DEFAULT_USER_TIMEZONE)
+    window_start, window_end = quest_window_for_date(quest_date, send_hour=send_hour, tz_name=user_tz)
 
     min_k = min(3, len(cats))
     max_k = min(5, len(cats))
@@ -802,6 +884,38 @@ class TelegramClient:
             data["reply_markup"] = json.dumps(reply_markup)
         return await self.call("sendMessage", data=data)
 
+    async def edit_message_text(
+        self,
+        chat_id: str | int,
+        message_id: int,
+        text: str,
+        reply_markup: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        data: dict[str, Any] = {
+            "chat_id": str(chat_id),
+            "message_id": str(message_id),
+            "text": text,
+        }
+        if reply_markup is not None:
+            data["reply_markup"] = json.dumps(reply_markup)
+        return await self.call("editMessageText", data=data)
+
+    async def edit_message_caption(
+        self,
+        chat_id: str | int,
+        message_id: int,
+        caption: str,
+        reply_markup: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        data: dict[str, Any] = {
+            "chat_id": str(chat_id),
+            "message_id": str(message_id),
+            "caption": caption,
+        }
+        if reply_markup is not None:
+            data["reply_markup"] = json.dumps(reply_markup)
+        return await self.call("editMessageCaption", data=data)
+
     async def answer_callback_query(
         self, callback_query_id: str, text: str = "", show_alert: bool = False
     ) -> dict[str, Any]:
@@ -1049,6 +1163,7 @@ async def review_lockbox_request(
     approve: bool,
     client: TelegramClient,
     igloo: Optional[IglooHomeClient] = None,
+    reviewer_name: str = "Admin",
 ) -> dict[str, Any]:
     with get_db() as conn:
         req = conn.execute("SELECT * FROM lockbox_requests WHERE id = ?", (req_id,)).fetchone()
@@ -1116,6 +1231,13 @@ async def review_lockbox_request(
         except Exception as exc:
             logger.error("Failed notifying user %s about lockbox review: %s", uid, exc)
 
+    lb_sync_line = (
+        f"🔑 Approved by {reviewer_name} — Code sent: {result['pin_code']}"
+        if approve
+        else f"❌ Denied by {reviewer_name}"
+    )
+    await sync_admin_review_messages(client, "lockbox_request", req_id, lb_sync_line)
+
     return result
 
 
@@ -1155,6 +1277,251 @@ def build_verify_submenu_markup(
     rows.append([{"text": "Upload verification picture", "callback_data": "action:upload_verification"}])
     rows.append([{"text": "← Back to Main Menu", "callback_data": "action:menu_main"}])
     return {"inline_keyboard": rows}
+
+
+def parse_env_admin_ids() -> list[str]:
+    return [x.strip() for x in (ADMIN_CHAT_ID or "").split(",") if x.strip()]
+
+
+def get_admin_chat_ids(
+    conn: Optional[sqlite3.Connection] = None,
+    exclude_chat_id: Optional[str | int] = None,
+) -> list[str]:
+    ids: list[str] = []
+    seen: set[str] = set()
+    excl = str(exclude_chat_id).strip() if exclude_chat_id is not None else ""
+
+    for aid in parse_env_admin_ids():
+        if aid and aid != excl and aid not in seen:
+            seen.add(aid)
+            ids.append(aid)
+
+    def _fetch_db_admins(c: sqlite3.Connection) -> list[str]:
+        rows = c.execute(
+            "SELECT chat_id, telegram_user_id FROM users WHERE is_admin = 1"
+        ).fetchall()
+        out = []
+        for r in rows:
+            cid = str(r["chat_id"] or r["telegram_user_id"] or "").strip()
+            if cid:
+                out.append(cid)
+        return out
+
+    db_admins = _fetch_db_admins(conn) if conn is not None else []
+    if conn is None:
+        with get_db() as tmp_conn:
+            db_admins = _fetch_db_admins(tmp_conn)
+    for cid in db_admins:
+        if cid and cid != excl and cid not in seen:
+            seen.add(cid)
+            ids.append(cid)
+    return ids
+
+
+def is_admin_actor(
+    chat_id: str | int,
+    user_id: str | int,
+    conn: Optional[sqlite3.Connection] = None,
+) -> bool:
+    env_ids = parse_env_admin_ids()
+    s_chat = str(chat_id).strip()
+    s_user = str(user_id).strip()
+    if s_chat in env_ids or s_user in env_ids:
+        return True
+
+    def _check_db(c: sqlite3.Connection) -> tuple[bool, bool]:
+        has_any_db_admin = bool(
+            c.execute("SELECT 1 FROM users WHERE is_admin = 1 LIMIT 1").fetchone()
+        )
+        matched = bool(
+            c.execute(
+                "SELECT 1 FROM users WHERE is_admin = 1 AND (telegram_user_id = ? OR chat_id = ?) LIMIT 1",
+                (s_user, s_chat),
+            ).fetchone()
+        )
+        return has_any_db_admin, matched
+
+    if conn is not None:
+        has_db_admin, matched = _check_db(conn)
+    else:
+        with get_db() as tmp_conn:
+            has_db_admin, matched = _check_db(tmp_conn)
+    if matched:
+        return True
+    return not env_ids and not has_db_admin
+
+
+def record_admin_review_message(
+    entity_type: str,
+    entity_id: int,
+    admin_chat_id: str | int,
+    message_id: Optional[int],
+    base_text: str,
+    is_caption: bool = False,
+) -> None:
+    if not message_id:
+        return
+    try:
+        with get_db() as conn:
+            conn.execute(
+                """
+                INSERT INTO admin_review_messages (entity_type, entity_id, admin_chat_id, message_id, is_caption, base_text)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (entity_type, int(entity_id), str(admin_chat_id), int(message_id), 1 if is_caption else 0, base_text),
+            )
+    except Exception as exc:
+        logger.warning("Failed recording admin review message: %s", exc)
+
+
+async def sync_admin_review_messages(
+    client: TelegramClient,
+    entity_type: str,
+    entity_id: int,
+    status_line: str,
+) -> None:
+    if not client or not client.configured:
+        return
+    with get_db() as conn:
+        rows = conn.execute(
+            """
+            SELECT id, admin_chat_id, message_id, is_caption, base_text
+            FROM admin_review_messages
+            WHERE entity_type = ? AND entity_id = ?
+            """,
+            (entity_type, int(entity_id)),
+        ).fetchall()
+    if not rows:
+        return
+    empty_markup = {"inline_keyboard": []}
+    for r in rows:
+        updated_text = f"{r['base_text']}\n\n{status_line}".strip()
+        try:
+            if r["is_caption"]:
+                if hasattr(client, "edit_message_caption"):
+                    await client.edit_message_caption(r["admin_chat_id"], int(r["message_id"]), updated_text[:1024], reply_markup=empty_markup)
+            else:
+                if hasattr(client, "edit_message_text"):
+                    await client.edit_message_text(r["admin_chat_id"], int(r["message_id"]), updated_text[:4096], reply_markup=empty_markup)
+        except Exception as exc:
+            logger.warning("Failed syncing admin review message %s/%s: %s", r["admin_chat_id"], r["message_id"], exc)
+
+
+def is_clothing_upload_enabled(
+    conn: Optional[sqlite3.Connection], user_id: Optional[str]
+) -> bool:
+    if not user_id:
+        return False
+
+    def _check(c: sqlite3.Connection) -> bool:
+        row = c.execute(
+            "SELECT clothing_upload_enabled FROM users WHERE telegram_user_id = ?",
+            (str(user_id),),
+        ).fetchone()
+        return bool(row and "clothing_upload_enabled" in row.keys() and row["clothing_upload_enabled"])
+
+    if conn is not None:
+        return _check(conn)
+    with get_db() as tmp_conn:
+        return _check(tmp_conn)
+
+
+async def notify_admins_text(
+    client: TelegramClient,
+    text: str,
+    reply_markup: Optional[dict[str, Any]] = None,
+    exclude_chat_id: Optional[str | int] = None,
+    log_label: str = "admin notification",
+) -> None:
+    for aid in get_admin_chat_ids(exclude_chat_id=exclude_chat_id):
+        try:
+            await client.send_text(aid, text, reply_markup=reply_markup)
+        except Exception as exc:
+            logger.error("Failed sending %s to admin %s: %s", log_label, aid, exc)
+
+
+def get_user_points_label(
+    conn: Optional[sqlite3.Connection] = None,
+    user_id: Optional[str] = None,
+    raw_label: Optional[str] = None,
+) -> str:
+    if raw_label is not None:
+        cleaned = str(raw_label).strip()
+        return cleaned or "Points"
+    if not user_id:
+        return "Points"
+
+    def _fetch(c: sqlite3.Connection) -> str:
+        row = c.execute(
+            "SELECT points_label FROM users WHERE telegram_user_id = ?",
+            (str(user_id),),
+        ).fetchone()
+        val = (row["points_label"] or "").strip() if (row and "points_label" in row.keys()) else ""
+        return val or "Points"
+
+    if conn is not None:
+        return _fetch(conn)
+    with get_db() as tmp_conn:
+        return _fetch(tmp_conn)
+
+
+def format_points_amount(amount: int, points_label: str = "Points") -> str:
+    lbl = (points_label or "").strip() or "Points"
+    if lbl.lower() == "points":
+        return f"{amount} pt{'s' if abs(amount) != 1 else ''}"
+    if abs(amount) == 1 and len(lbl) > 2 and lbl.lower().endswith("s") and not lbl.lower().endswith("ss"):
+        return f"{amount} {lbl[:-1]}"
+    return f"{amount} {lbl}"
+
+
+def format_points_signed(delta: int, points_label: str = "Points") -> str:
+    sign = "+" if delta >= 0 else "-"
+    return f"{sign}{format_points_amount(abs(delta), points_label)}"
+
+
+async def grant_points_with_notification(
+    target_user_id: str,
+    delta: int,
+    reason: str,
+    client: Optional[TelegramClient] = None,
+) -> dict[str, Any]:
+    clean_reason = (reason or "").strip() or "Bonus from admin"
+    with get_db() as conn:
+        user = conn.execute(
+            "SELECT telegram_user_id, chat_id, display_name, username, points_label FROM users WHERE telegram_user_id = ?",
+            (str(target_user_id),),
+        ).fetchone()
+        if not user:
+            raise HTTPException(status_code=404, detail="User not found")
+        new_balance = adjust_user_points(conn, str(target_user_id), int(delta), clean_reason)
+        pts_label = get_user_points_label(raw_label=user["points_label"] if "points_label" in user.keys() else "")
+        target_chat_id = str(user["chat_id"] or "")
+        display_name = user["display_name"] or str(target_user_id)
+        menu_markup = build_main_menu_markup(conn, str(target_user_id))
+
+    if client and client.configured and target_chat_id:
+        if delta >= 0:
+            header = f"🎁 You received {format_points_signed(delta, pts_label)}!"
+        else:
+            header = f"📉 {format_points_amount(abs(delta), pts_label)} were deducted."
+        user_msg = (
+            f"{header}\n"
+            f"Reason: {clean_reason}\n"
+            f"New Balance: {format_points_amount(new_balance, pts_label)}"
+        )
+        try:
+            await client.send_text(target_chat_id, user_msg, reply_markup=menu_markup)
+        except Exception as exc:
+            logger.error("Failed notifying user %s about point grant: %s", target_user_id, exc)
+
+    return {
+        "telegram_user_id": str(target_user_id),
+        "display_name": display_name,
+        "delta": int(delta),
+        "reason": clean_reason,
+        "points": new_balance,
+        "points_label": pts_label,
+    }
 
 
 def has_pending_clothing_selection(
@@ -1237,14 +1604,30 @@ def build_main_menu_markup(
     rows: list[list[dict[str, str]]] = []
     if has_pending_clothing_selection(conn, user_id):
         rows.append([{"text": "📸 Verify Clothing Selection", "callback_data": "action:upload_clothing_selection_verify"}])
+    pts_label = get_user_points_label(conn, user_id) if user_id else "Points"
+    rows.append([{"text": tasks_label, "callback_data": "action:menu_tasks"}])
+    if is_clothing_upload_enabled(conn, user_id):
+        rows.append([{"text": "👗 Clothing Wardrobe", "callback_data": "action:menu_clothing"}])
     rows.extend(
         [
-            [{"text": tasks_label, "callback_data": "action:menu_tasks"}],
-            [{"text": "👗 Clothing Wardrobe", "callback_data": "action:menu_clothing"}],
             [{"text": "Select a Reward (3 Random Choices)", "callback_data": "action:rewards"}],
-            [{"text": "Points History", "callback_data": "action:history"}],
+            [{"text": f"{pts_label} History", "callback_data": "action:history"}],
         ]
     )
+    if user_id:
+        is_explicit_admin = str(user_id) in parse_env_admin_ids()
+        if not is_explicit_admin:
+            def _is_db_admin(c: sqlite3.Connection) -> bool:
+                r = c.execute("SELECT is_admin, chat_id FROM users WHERE telegram_user_id = ?", (user_id,)).fetchone()
+                if not r:
+                    return False
+                return bool(r["is_admin"]) or str(r["chat_id"] or "") in parse_env_admin_ids()
+            is_explicit_admin = _is_db_admin(conn) if conn is not None else False
+            if conn is None:
+                with get_db() as tmp_conn:
+                    is_explicit_admin = _is_db_admin(tmp_conn)
+        if is_explicit_admin:
+            rows.append([{"text": "🎁 Give Points (Admin)", "callback_data": "action:admin_give_points"}])
     if user_id:
         def _has_lockbox(c: sqlite3.Connection) -> bool:
             u_row = c.execute(
@@ -1278,10 +1661,12 @@ def build_rewards_message(
     gamble_streak: int = 0,
     can_upgrade: bool = True,
     user_costs: Optional[dict[int, int]] = None,
+    points_label: str = "Points",
 ) -> tuple[str, dict[str, Any]]:
+    lbl = (points_label or "").strip() or "Points"
     if not choices:
         return (
-            f"Your balance: {points} pts.\n\nNo active rewards are configured yet. Ask the admin to add rewards in the web dashboard.",
+            f"Your balance: {format_points_amount(points, lbl)}.\n\nNo active rewards are configured yet. Ask the admin to add rewards in the web dashboard.",
             {"inline_keyboard": [[{"text": "Back to Menu", "callback_data": "action:menu"}]]},
         )
 
@@ -1291,7 +1676,7 @@ def build_rewards_message(
     fail_chance = 100 - win_chance
 
     lines = [
-        f"Your Points: {points} pts",
+        f"Your {lbl}: {format_points_amount(points, lbl)}",
         "",
         "Your 3 current reward choices (stay until you pick one, upgrade, or re-roll):",
     ]
@@ -1300,11 +1685,11 @@ def build_rewards_message(
         r_label = RARITY_LABELS.get(normalize_rarity(r["rarity"]), "Basic")
         r_cost = user_costs[int(r["id"])] if (user_costs and int(r["id"]) in user_costs) else int(r["cost"])
         desc = f" — {r['description']}" if r["description"] else ""
-        lines.append(f"{idx}. [{r_label}] {r['title']} ({r_cost} pts){desc}")
+        lines.append(f"{idx}. [{r_label}] {r['title']} ({format_points_amount(r_cost, lbl)}){desc}")
         keyboard.append(
             [
                 {
-                    "text": f"[{r_label}] {r['title']} ({r_cost} pts)",
+                    "text": f"[{r_label}] {r['title']} ({format_points_amount(r_cost, lbl)})",
                     "callback_data": f"redeem:{r['id']}",
                 }
             ]
@@ -1314,10 +1699,10 @@ def build_rewards_message(
         lines.append("")
         lines.append(
             f"Gamble Upgrade Odds: {win_chance}% upgrade / {fail_chance}% fail "
-            f"(Cost: {gamble_cost} pts • Successful upgrades this roll: {gamble_streak})"
+            f"(Cost: {format_points_amount(gamble_cost, lbl)} • Successful upgrades this roll: {gamble_streak})"
         )
         gamble_label = (
-            f"Gamble Upgrade ({gamble_cost} pts • {win_chance}% chance)"
+            f"Gamble Upgrade ({format_points_amount(gamble_cost, lbl)} • {win_chance}% chance)"
             if gamble_cost > 0
             else f"Gamble Upgrade (Free • {win_chance}% chance)"
         )
@@ -1327,7 +1712,7 @@ def build_rewards_message(
         lines.append("All current choices are already at the highest available rarity!")
 
     reroll_label = (
-        f"Re-roll 3 New Choices ({reroll_cost} pts)"
+        f"Re-roll 3 New Choices ({format_points_amount(reroll_cost, lbl)})"
         if reroll_cost > 0
         else "Re-roll 3 New Choices (Free)"
     )
@@ -1350,21 +1735,26 @@ async def send_points_menu(
 ) -> None:
     with get_db() as conn:
         user = conn.execute(
-            "SELECT points, quest_streak FROM users WHERE telegram_user_id = ?", (user_id,)
+            "SELECT points, quest_streak, points_label, streak_freezes FROM users WHERE telegram_user_id = ?", (user_id,)
         ).fetchone()
         settings = get_settings(conn)
         markup = build_main_menu_markup(conn, user_id)
     points = int(user["points"]) if user else 0
     streak = int(user["quest_streak"]) if user else 0
+    freezes = int(user["streak_freezes"]) if (user and "streak_freezes" in user.keys() and user["streak_freezes"]) else 0
+    pts_label = get_user_points_label(raw_label=user["points_label"] if (user and "points_label" in user.keys()) else "")
     streak_line = f"Current Streak: 🔥 {streak} day{'s' if streak != 1 else ''}\n" if streak > 0 else ""
+    if freezes > 0:
+        streak_line += f"Streak Freezes: 🧊 {freezes}\n"
     v_pts = settings.get("verification_points", 1)
+    comp_bonus = settings.get("quest_completion_bonus", 5)
     text = (
-        f"Points & Rewards Menu\n"
-        f"Current Balance: {points} pts\n"
+        f"{pts_label} & Rewards Menu\n"
+        f"Current Balance: {format_points_amount(points, pts_label)}\n"
         f"{streak_line}\n"
         f"• Upload clothing: adds directly to your album\n"
-        f"• Upload verification picture: +{v_pts} pt{'s' if v_pts != 1 else ''} when approved\n"
-        f"• Quest tasks: +1 to +3 pts when approved (+{settings.get('quest_completion_bonus', 5)} bonus for finishing all today's tasks)\n\n"
+        f"• Upload verification picture: {format_points_signed(v_pts, pts_label)} when approved\n"
+        f"• Quest tasks: +1 to +{format_points_amount(3, pts_label)} when approved (+{format_points_amount(comp_bonus, pts_label)} bonus for finishing all today's tasks)\n\n"
         f"Choose an option below:"
     )
     await client.send_text(chat_id, text, reply_markup=markup)
@@ -1392,6 +1782,8 @@ async def review_submission(
     approve: bool,
     client: TelegramClient,
     points_override: Optional[int] = None,
+    rejection_reason: str = "",
+    reviewer_name: str = "Admin",
 ) -> dict[str, Any]:
     with get_db() as conn:
         sub = conn.execute(
@@ -1414,11 +1806,12 @@ async def review_submission(
         task_title = sub["task_title"] or ""
         pts = int(points_override) if points_override is not None else int(sub["pending_points"])
         user = conn.execute(
-            "SELECT chat_id, display_name, points, quest_streak, best_quest_streak, last_completed_quest_date FROM users WHERE telegram_user_id = ?",
+            "SELECT chat_id, display_name, points, quest_streak, best_quest_streak, last_completed_quest_date, points_label, streak_freezes FROM users WHERE telegram_user_id = ?",
             (uid,),
         ).fetchone()
         user_chat_id = user["chat_id"] if user else uid
         user_name = user["display_name"] if user else uid
+        user_pts_label = get_user_points_label(raw_label=user["points_label"] if (user and "points_label" in user.keys()) else "")
         settings = get_settings(conn)
         bonus_awarded_now = 0
         streak_bonus_now = 0
@@ -1483,21 +1876,39 @@ async def review_submission(
                             last_done = user["last_completed_quest_date"] if user else None
                             cur_streak = int(user["quest_streak"]) if user else 0
                             best_streak = int(user["best_quest_streak"]) if user else 0
+                            cur_freezes = int(user["streak_freezes"]) if (user and "streak_freezes" in user.keys() and user["streak_freezes"]) else 0
+                            freezes_used_now = 0
                             if last_done == prev_date_str:
                                 new_streak = cur_streak + 1
                             elif last_done == quest["quest_date"]:
                                 new_streak = max(cur_streak, 1)
+                            elif last_done and cur_streak > 0:
+                                try:
+                                    last_done_date = datetime.strptime(last_done, "%Y-%m-%d").date()
+                                    missed_days = (q_date - last_done_date).days - 1
+                                except ValueError:
+                                    missed_days = 0
+                                if missed_days > 0 and cur_freezes >= missed_days:
+                                    freezes_used_now = missed_days
+                                    cur_freezes -= missed_days
+                                    new_streak = cur_streak + 1
+                                else:
+                                    new_streak = 1
                             else:
                                 new_streak = 1
                             best_streak = max(best_streak, new_streak)
                             conn.execute(
                                 """
                                 UPDATE users
-                                SET quest_streak = ?, best_quest_streak = ?, last_completed_quest_date = ?, updated_at = ?
+                                SET quest_streak = ?, best_quest_streak = ?, last_completed_quest_date = ?, streak_freezes = ?, updated_at = ?
                                 WHERE telegram_user_id = ?
                                 """,
-                                (new_streak, best_streak, quest["quest_date"], now_iso, uid),
+                                (new_streak, best_streak, quest["quest_date"], cur_freezes, now_iso, uid),
                             )
+                            if freezes_used_now > 0:
+                                bonus_lines.append(
+                                    f"🧊 Streak Freeze used ({freezes_used_now}x)! Your 🔥 {new_streak}-day streak was saved! ({cur_freezes} freeze{'s' if cur_freezes != 1 else ''} left)"
+                                )
 
                             s3 = settings.get("streak_3_bonus", 5)
                             s7 = settings.get("streak_7_bonus", 10)
@@ -1539,10 +1950,10 @@ async def review_submission(
             )
             user_msg = (
                 f"{praise_prefix}Your {label_text} was approved! "
-                f"You earned +{pts} pt{'s' if pts != 1 else ''} (Balance: {new_balance} pts)."
+                f"You earned {format_points_signed(pts, user_pts_label)} (Balance: {format_points_amount(new_balance, user_pts_label)})."
             )
             if bonus_lines:
-                user_msg += "\n\n" + "\n".join(bonus_lines) + f"\nNew Balance: {new_balance} pts."
+                user_msg += "\n\n" + "\n".join(bonus_lines) + f"\nNew Balance: {format_points_amount(new_balance, user_pts_label)}."
 
             result = {
                 "id": submission_id,
@@ -1575,7 +1986,9 @@ async def review_submission(
                 if sub_type == "quest_task" and cat_name
                 else ("clothing selection verification picture" if sub_type == "clothing_selection" else f"{sub_type} picture")
             )
-            user_msg = f"Your {label_text} wasn't approved this time, so no points were awarded. You can submit another photo if you'd like!"
+            clean_rej_reason = (rejection_reason or "").strip()
+            reason_line = f"\nReason: {clean_rej_reason}\n" if clean_rej_reason else " "
+            user_msg = f"Your {label_text} wasn't approved this time, so no points were awarded.{reason_line}You can submit another photo if you'd like!"
             result = {
                 "id": submission_id,
                 "status": "rejected",
@@ -1591,11 +2004,15 @@ async def review_submission(
         except Exception as exc:
             logger.error("Failed notifying user %s about submission review: %s", uid, exc)
 
-    if admin_bonus_note and client.configured and ADMIN_CHAT_ID:
-        try:
-            await client.send_text(ADMIN_CHAT_ID, admin_bonus_note)
-        except Exception as exc:
-            logger.error("Failed notifying admin about quest bonus: %s", exc)
+    if admin_bonus_note and client.configured:
+        await notify_admins_text(client, admin_bonus_note, log_label="quest bonus")
+
+    if approve:
+        sync_line = f"✅ Approved by {reviewer_name} ({format_points_signed(pts, user_pts_label)})"
+    else:
+        clean_r = (rejection_reason or "").strip()
+        sync_line = f"❌ Rejected by {reviewer_name}" + (f" — Reason: {clean_r}" if clean_r else "")
+    await sync_admin_review_messages(client, "submission", submission_id, sync_line)
 
     return result
 
@@ -1721,19 +2138,26 @@ async def handle_callback_query(
                 )
         except Exception as exc:
             logger.error("Failed sending bonus quest audio to user %s: %s", user_id, exc)
-        if ADMIN_CHAT_ID and str(chat_id) != ADMIN_CHAT_ID:
-            handle = f" (@{username})" if username else ""
-            try:
-                await client.send_text(
-                    ADMIN_CHAT_ID,
-                    f"✨ {full_name}{handle} claimed a Bonus Task:\n[{pick['category_name']}] {pick['task_title']}",
-                )
-            except Exception as exc:
-                logger.error("Failed notifying admin about bonus task: %s", exc)
+        handle = f" (@{username})" if username else ""
+        await notify_admins_text(
+            client,
+            f"✨ {full_name}{handle} claimed a Bonus Task:\n[{pick['category_name']}] {pick['task_title']}",
+            exclude_chat_id=chat_id,
+            log_label="bonus task alert",
+        )
         return
 
     if data == "action:menu_clothing":
         with get_db() as conn:
+            if not is_clothing_upload_enabled(conn, user_id):
+                menu_markup = build_main_menu_markup(conn, user_id)
+                await client.answer_callback_query(cb_id, text="Clothing uploads are currently turned off.", show_alert=True)
+                await client.send_text(
+                    chat_id,
+                    "👗 Clothing uploads are currently turned off by the admin. If you're submitting a verification photo, tap 📸 Verify Clothing Selection or 📋 Tasks below instead!",
+                    reply_markup=menu_markup,
+                )
+                return
             has_sel = has_pending_clothing_selection(conn, user_id)
             clothing_markup = build_clothing_submenu_markup(conn, user_id)
         if has_sel:
@@ -1771,6 +2195,15 @@ async def handle_callback_query(
 
     if data == "action:upload_clothing":
         with get_db() as conn:
+            if not is_clothing_upload_enabled(conn, user_id):
+                menu_markup = build_main_menu_markup(conn, user_id)
+                await client.answer_callback_query(cb_id, text="Clothing uploads are currently turned off.", show_alert=True)
+                await client.send_text(
+                    chat_id,
+                    "👗 Clothing uploads are currently turned off by the admin. If you're submitting a verification photo, tap 📸 Verify Clothing Selection or 📋 Tasks below instead!",
+                    reply_markup=menu_markup,
+                )
+                return
             conn.execute(
                 "UPDATE users SET pending_upload_mode = 'clothing', updated_at = ? WHERE telegram_user_id = ?",
                 (utc_now_iso(), user_id),
@@ -1793,6 +2226,71 @@ async def handle_callback_query(
         await client.send_text(
             chat_id,
             f"Ready for your verification picture! Send the photo now — it stays private and earns +{v_pts} pt{'s' if v_pts != 1 else ''} once approved. (Send /cancel to cancel.)",
+        )
+        return
+
+    if data == "action:admin_give_points":
+        if not is_admin_actor(chat_id, user_id):
+            await client.answer_callback_query(cb_id, text="Only admins can give points.", show_alert=True)
+            return
+        with get_db() as conn:
+            urows = conn.execute(
+                "SELECT telegram_user_id, display_name, username, points, points_label FROM users ORDER BY display_name COLLATE NOCASE ASC"
+            ).fetchall()
+        if not urows:
+            await client.answer_callback_query(cb_id, text="No users found yet.", show_alert=True)
+            return
+        kb = []
+        for u in urows:
+            ulbl = get_user_points_label(raw_label=u["points_label"] if "points_label" in u.keys() else "")
+            kb.append([
+                {
+                    "text": f"👤 {u['display_name']} ({format_points_amount(int(u['points']), ulbl)})",
+                    "callback_data": f"admin_give_user:{u['telegram_user_id']}",
+                }
+            ])
+        kb.append([{"text": "Cancel", "callback_data": "admin_give_cancel"}])
+        await client.answer_callback_query(cb_id)
+        await client.send_text(
+            chat_id,
+            "🎁 Who would you like to give points to?\n(Tip: you can also use /givepoints <name> <amount> <reason>)",
+            reply_markup={"inline_keyboard": kb},
+        )
+        return
+
+    if data == "admin_give_cancel":
+        with get_db() as conn:
+            conn.execute("DELETE FROM bot_state WHERE key = ?", (f"admin_give_points:{user_id}",))
+            conn.execute("DELETE FROM bot_state WHERE key = ?", (f"admin_reject_reason:{user_id}",))
+        await client.answer_callback_query(cb_id, text="Cancelled.")
+        await client.send_text(chat_id, "Cancelled giving points.")
+        return
+
+    if data.startswith("admin_give_user:"):
+        if not is_admin_actor(chat_id, user_id):
+            await client.answer_callback_query(cb_id, text="Only admins can give points.", show_alert=True)
+            return
+        target_uid = data.split(":", 1)[1].strip()
+        with get_db() as conn:
+            tuser = conn.execute(
+                "SELECT telegram_user_id, display_name, points, points_label FROM users WHERE telegram_user_id = ?",
+                (target_uid,),
+            ).fetchone()
+            if not tuser:
+                await client.answer_callback_query(cb_id, text="User not found.", show_alert=True)
+                return
+            ulbl = get_user_points_label(raw_label=tuser["points_label"] if "points_label" in tuser.keys() else "")
+            state_val = json.dumps({"step": "amount", "target_user_id": target_uid})
+            conn.execute(
+                "INSERT INTO bot_state(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (f"admin_give_points:{user_id}", state_val),
+            )
+        await client.answer_callback_query(cb_id)
+        await client.send_text(
+            chat_id,
+            f"🎁 Giving {ulbl} to {tuser['display_name']} (Balance: {format_points_amount(int(tuser['points']), ulbl)}).\n\n"
+            f"Send the number of {ulbl} (e.g. 5 or -2), or send amount + reason in one message (e.g. 5 Great job today!).\n"
+            f"Send /cancel to cancel.",
         )
         return
 
@@ -1854,10 +2352,11 @@ async def handle_callback_query(
         except (IndexError, ValueError):
             await client.answer_callback_query(cb_id, text="Invalid task.", show_alert=True)
             return
+        now_iso = utc_now_iso()
         with get_db() as conn:
             item = conn.execute(
                 """
-                SELECT qi.*, dq.telegram_user_id
+                SELECT qi.*, dq.telegram_user_id, dq.window_end
                 FROM daily_quest_items qi
                 JOIN daily_quests dq ON dq.id = qi.quest_id
                 WHERE qi.id = ?
@@ -1869,6 +2368,21 @@ async def handle_callback_query(
                 return
             if item["status"] == "approved":
                 await client.answer_callback_query(cb_id, text="You already completed this task!", show_alert=True)
+                return
+            if item["status"] == "expired" or (item["window_end"] and item["window_end"] <= now_iso):
+                if item["status"] == "pending":
+                    conn.execute("UPDATE daily_quest_items SET status = 'expired' WHERE id = ?", (quest_item_id,))
+                menu_markup = build_main_menu_markup(conn, user_id)
+                await client.answer_callback_query(
+                    cb_id,
+                    text="This quest has expired! Open 📋 Tasks for today's active tasks.",
+                    show_alert=True,
+                )
+                await client.send_text(
+                    chat_id,
+                    "⏰ That quest has expired (quests expire after 24 hours). Tap 📋 Tasks below for your current tasks:",
+                    reply_markup=menu_markup,
+                )
                 return
             conn.execute(
                 "UPDATE users SET pending_upload_mode = ?, updated_at = ? WHERE telegram_user_id = ?",
@@ -1890,8 +2404,9 @@ async def handle_callback_query(
             can_up = find_upgrade_candidate(conn, [int(r["id"]) for r in choices]) is not None
             u_costs = {int(r["id"]): get_user_reward_pricing(conn, user_id, r)[0] for r in choices}
         await client.answer_callback_query(cb_id)
+        pts_label = get_user_points_label(user_id=user_id)
         text, markup = build_rewards_message(
-            int(fresh_user["points"]), choices, settings, int(fresh_user["gamble_success_streak"]), can_up, u_costs
+            int(fresh_user["points"]), choices, settings, int(fresh_user["gamble_success_streak"]), can_up, u_costs, pts_label
         )
         await client.send_text(chat_id, text, reply_markup=markup)
         return
@@ -1917,7 +2432,7 @@ async def handle_callback_query(
             u_costs = {int(r["id"]): get_user_reward_pricing(conn, user_id, r)[0] for r in choices}
 
         await client.answer_callback_query(cb_id, text="Rolled 3 new reward choices!")
-        text, markup = build_rewards_message(cur_pts, choices, settings, 0, can_up, u_costs)
+        text, markup = build_rewards_message(cur_pts, choices, settings, 0, can_up, u_costs, get_user_points_label(user_id=user_id))
         await client.send_text(chat_id, text, reply_markup=markup)
         return
 
@@ -1988,14 +2503,14 @@ async def handle_callback_query(
         await client.answer_callback_query(
             cb_id, text="Upgrade succeeded!" if succeeded else "Upgrade failed!"
         )
-        body, markup = build_rewards_message(cur_pts, updated_choices, settings, streak, can_up, u_costs)
+        body, markup = build_rewards_message(cur_pts, updated_choices, settings, streak, can_up, u_costs, get_user_points_label(user_id=user_id))
         await client.send_text(chat_id, header + body, reply_markup=markup)
         return
 
     if data == "action:history":
         with get_db() as conn:
             fresh_user = conn.execute(
-                "SELECT points FROM users WHERE telegram_user_id = ?", (user_id,)
+                "SELECT points, points_label FROM users WHERE telegram_user_id = ?", (user_id,)
             ).fetchone()
             txns = conn.execute(
                 """
@@ -2007,14 +2522,14 @@ async def handle_callback_query(
                 """,
                 (user_id,),
             ).fetchall()
+        pts_label = get_user_points_label(raw_label=fresh_user["points_label"] if (fresh_user and "points_label" in fresh_user.keys()) else "")
         await client.answer_callback_query(cb_id)
         if not txns:
-            msg = f"Your Balance: {fresh_user['points']} pts\n\nNo point activity yet."
+            msg = f"Your {pts_label} Balance: {format_points_amount(int(fresh_user['points']), pts_label)}\n\nNo activity yet."
         else:
-            lines = [f"Your Balance: {fresh_user['points']} pts", "", "Recent activity:"]
+            lines = [f"Your {pts_label} Balance: {format_points_amount(int(fresh_user['points']), pts_label)}", "", "Recent activity:"]
             for t in txns:
-                sign = "+" if t["delta"] >= 0 else ""
-                lines.append(f"• {sign}{t['delta']} pts — {t['reason']}")
+                lines.append(f"• {format_points_signed(int(t['delta']), pts_label)} — {t['reason']}")
             msg = "\n".join(lines)
         await client.send_text(
             chat_id,
@@ -2102,6 +2617,24 @@ async def handle_callback_query(
                 (now, user_id),
             )
 
+        freeze_note = ""
+        admin_freeze_note = ""
+        if "grants_streak_freeze" in reward.keys() and reward["grants_streak_freeze"]:
+            with get_db() as conn:
+                conn.execute(
+                    "UPDATE users SET streak_freezes = streak_freezes + 1, updated_at = ? WHERE telegram_user_id = ?",
+                    (now, user_id),
+                )
+                new_freezes = int(
+                    conn.execute("SELECT streak_freezes FROM users WHERE telegram_user_id = ?", (user_id,)).fetchone()["streak_freezes"]
+                )
+                conn.execute(
+                    "UPDATE reward_redemptions SET fulfilled = 1 WHERE telegram_user_id = ? AND reward_id = ? AND redeemed_at = ?",
+                    (user_id, reward_id, now),
+                )
+            freeze_note = f"\n\n🧊 Streak Freeze added! You now have {new_freezes} freeze{'s' if new_freezes != 1 else ''} ready — if you ever miss a day, your streak will be saved automatically!"
+            admin_freeze_note = f"\n🧊 Streak Freeze granted automatically (User now has {new_freezes})"
+
         lockbox_code_note = ""
         admin_lockbox_note = ""
         if reward["includes_lockbox_code"]:
@@ -2141,26 +2674,22 @@ async def handle_callback_query(
             f"Reward selected: {reward['title']} (-{cost} pts)\n"
             f"Remaining balance: {new_balance} pts\n"
             f"(Next time this reward appears, its cost will be {next_cost} pts.)"
-            f"{lockbox_code_note}\n\n"
+            f"{freeze_note}{lockbox_code_note}\n\n"
             f"I've notified the admin!",
             reply_markup=menu_markup,
         )
 
-        # Notify admin about the selected reward
-        if ADMIN_CHAT_ID:
-            handle = f" (@{username})" if username else ""
-            admin_prompt = (
-                f"Reward Selected!\n\n"
-                f"User: {full_name}{handle}\n"
-                f"Reward: {reward['title']} ({cost} pts)\n"
-                f"New Reward Cost: {next_cost} pts (+{cost_inc})\n"
-                f"Remaining Balance: {new_balance} pts"
-                f"{admin_lockbox_note}"
-            )
-            try:
-                await client.send_text(ADMIN_CHAT_ID, admin_prompt)
-            except Exception as exc:
-                logger.error("Failed to notify ADMIN_CHAT_ID on reward redemption: %s", exc)
+        # Notify all admins about the selected reward
+        handle = f" (@{username})" if username else ""
+        admin_prompt = (
+            f"Reward Selected!\n\n"
+            f"User: {full_name}{handle}\n"
+            f"Reward: {reward['title']} ({cost} pts)\n"
+            f"New Reward Cost: {next_cost} pts (+{cost_inc})\n"
+            f"Remaining Balance: {new_balance} pts"
+            f"{admin_freeze_note}{admin_lockbox_note}"
+        )
+        await notify_admins_text(client, admin_prompt, log_label="reward redemption")
         return
 
     if data == "action:request_lockbox":
@@ -2179,7 +2708,10 @@ async def handle_callback_query(
             return
 
         now = utc_now_iso()
-        if is_lockbox_approval_hours():
+        with get_db() as conn:
+            tz_row = conn.execute("SELECT timezone FROM users WHERE telegram_user_id = ?", (user_id,)).fetchone()
+        user_tz = (tz_row["timezone"] if (tz_row and tz_row["timezone"]) else DEFAULT_USER_TIMEZONE)
+        if is_lockbox_approval_hours(now_for_user(user_tz)):
             with get_db() as conn:
                 cur = conn.execute(
                     """
@@ -2195,24 +2727,23 @@ async def handle_callback_query(
                 "🔑 Your lockbox key request has been sent to the admin for approval!",
                 reply_markup=menu_markup,
             )
-            if ADMIN_CHAT_ID:
-                handle = f" (@{username})" if username else ""
-                markup = {
-                    "inline_keyboard": [
-                        [
-                            {"text": "Approve (Send Code)", "callback_data": f"approve_lock:{req_id}"},
-                            {"text": "Deny", "callback_data": f"deny_lock:{req_id}"},
-                        ]
+            handle = f" (@{username})" if username else ""
+            markup = {
+                "inline_keyboard": [
+                    [
+                        {"text": "Approve (Send Code)", "callback_data": f"approve_lock:{req_id}"},
+                        {"text": "Deny", "callback_data": f"deny_lock:{req_id}"},
                     ]
-                }
+                ]
+            }
+            lb_msg_text = f"🔑 Lockbox Key Request from {full_name}{handle}\nDevice: {dev_id}\nApprove to generate & send a one-time code:"
+            for aid in get_admin_chat_ids():
                 try:
-                    await client.send_text(
-                        ADMIN_CHAT_ID,
-                        f"🔑 Lockbox Key Request from {full_name}{handle}\nDevice: {dev_id}\nApprove to generate & send a one-time code:",
-                        reply_markup=markup,
-                    )
+                    sent_res = await client.send_text(aid, lb_msg_text, reply_markup=markup)
+                    if isinstance(sent_res, dict) and sent_res.get("message_id"):
+                        record_admin_review_message("lockbox_request", req_id, aid, sent_res["message_id"], lb_msg_text, is_caption=False)
                 except Exception as exc:
-                    logger.error("Failed notifying admin about lockbox request: %s", exc)
+                    logger.error("Failed notifying admin %s about lockbox request: %s", aid, exc)
             return
         else:
             try:
@@ -2222,14 +2753,11 @@ async def handle_callback_query(
                 logger.error("After-hours lockbox PIN error for user %s: %s", user_id, exc)
                 await client.answer_callback_query(cb_id, text="Could not generate lockbox code.", show_alert=True)
                 await client.send_text(chat_id, "Sorry, I couldn't generate a lockbox code right now. Please try again or contact the admin.")
-                if ADMIN_CHAT_ID:
-                    try:
-                        await client.send_text(
-                            ADMIN_CHAT_ID,
-                            f"⚠️ Lockbox PIN error for {full_name} (device {dev_id}):\n{str(exc)[:400]}",
-                        )
-                    except Exception:
-                        pass
+                await notify_admins_text(
+                    client,
+                    f"⚠️ Lockbox PIN error for {full_name} (device {dev_id}):\n{str(exc)[:400]}",
+                    log_label="lockbox PIN error",
+                )
                 return
             with get_db() as conn:
                 conn.execute(
@@ -2245,19 +2773,16 @@ async def handle_callback_query(
                 f"🔑 Your lockbox access code is: {pin_code}\n(" + (f"Active now — valid until {pin_info['expires_label']}." if pin_info.get("expires_label") else "Active now.") + ")",
                 reply_markup=menu_markup,
             )
-            if ADMIN_CHAT_ID:
-                handle = f" (@{username})" if username else ""
-                try:
-                    await client.send_text(
-                        ADMIN_CHAT_ID,
-                        f"🔑 Auto-issued after-hours lockbox code to {full_name}{handle}\nDevice: {dev_id}\nCode: {pin_code}",
-                    )
-                except Exception as exc:
-                    logger.error("Failed notifying admin about auto lockbox code: %s", exc)
+            handle = f" (@{username})" if username else ""
+            await notify_admins_text(
+                client,
+                f"🔑 Auto-issued after-hours lockbox code to {full_name}{handle}\nDevice: {dev_id}\nCode: {pin_code}",
+                log_label="auto lockbox code",
+            )
             return
 
     if data.startswith("approve_lock:") or data.startswith("deny_lock:"):
-        is_admin = not ADMIN_CHAT_ID or str(chat_id) == ADMIN_CHAT_ID or user_id == ADMIN_CHAT_ID
+        is_admin = is_admin_actor(chat_id, user_id)
         if not is_admin:
             await client.answer_callback_query(cb_id, text="Only the admin can approve or deny lockbox requests.", show_alert=True)
             return
@@ -2268,7 +2793,7 @@ async def handle_callback_query(
             await client.answer_callback_query(cb_id, text="Invalid lockbox request.", show_alert=True)
             return
         try:
-            res = await review_lockbox_request(req_id, approve=approve, client=client)
+            res = await review_lockbox_request(req_id, approve=approve, client=client, reviewer_name=full_name)
         except HTTPException as exc:
             await client.answer_callback_query(cb_id, text=str(exc.detail)[:180], show_alert=True)
             return
@@ -2286,8 +2811,38 @@ async def handle_callback_query(
             await client.send_text(chat_id, f"Denied {res['user_name']}'s lockbox request.")
         return
 
+    if data.startswith("reject_sub_cancel:"):
+        with get_db() as conn:
+            conn.execute("DELETE FROM bot_state WHERE key = ?", (f"admin_reject_reason:{user_id}",))
+        await client.answer_callback_query(cb_id, text="Cancelled.")
+        await client.send_text(chat_id, "Cancelled rejection — submission is still pending.")
+        return
+
+    if data.startswith("reject_sub_now:"):
+        if not is_admin_actor(chat_id, user_id):
+            await client.answer_callback_query(cb_id, text="Only the admin can reject photos.", show_alert=True)
+            return
+        try:
+            sub_id = int(data.split(":", 1)[1])
+        except ValueError:
+            await client.answer_callback_query(cb_id, text="Invalid submission.", show_alert=True)
+            return
+        with get_db() as conn:
+            conn.execute("DELETE FROM bot_state WHERE key = ?", (f"admin_reject_reason:{user_id}",))
+        try:
+            res = await review_submission(sub_id, approve=False, client=client, reviewer_name=full_name)
+        except HTTPException:
+            await client.answer_callback_query(cb_id, text="Submission not found.", show_alert=True)
+            return
+        if res["already_reviewed"]:
+            await client.answer_callback_query(cb_id, text=f"Already {res['status']}.", show_alert=True)
+            return
+        await client.answer_callback_query(cb_id, text="Rejected (0 pts awarded).")
+        await client.send_text(chat_id, f"Rejected {res['user_name']}'s submission (no points awarded).")
+        return
+
     if data.startswith("approve_sub:") or data.startswith("reject_sub:"):
-        is_admin = not ADMIN_CHAT_ID or str(chat_id) == ADMIN_CHAT_ID or user_id == ADMIN_CHAT_ID
+        is_admin = is_admin_actor(chat_id, user_id)
         if not is_admin:
             await client.answer_callback_query(cb_id, text="Only the admin can approve or reject photos.", show_alert=True)
             return
@@ -2303,9 +2858,36 @@ async def handle_callback_query(
         except (IndexError, ValueError):
             await client.answer_callback_query(cb_id, text="Invalid submission.", show_alert=True)
             return
+        if not approve:
+            with get_db() as conn:
+                srow = conn.execute("SELECT status FROM submissions WHERE id = ?", (sub_id,)).fetchone()
+                if not srow:
+                    await client.answer_callback_query(cb_id, text="Submission not found.", show_alert=True)
+                    return
+                if srow["status"] != "pending":
+                    await client.answer_callback_query(cb_id, text=f"Already {srow['status']}.", show_alert=True)
+                    return
+                conn.execute(
+                    "INSERT INTO bot_state(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (f"admin_reject_reason:{user_id}", json.dumps({"submission_id": sub_id, "admin_name": full_name})),
+                )
+            await client.answer_callback_query(cb_id)
+            await client.send_text(
+                chat_id,
+                "📝 Reply with a rejection reason to send to the user (e.g. 'Lighting too dark'), or tap below to reject without a reason:",
+                reply_markup={
+                    "inline_keyboard": [
+                        [
+                            {"text": "❌ Reject without reason", "callback_data": f"reject_sub_now:{sub_id}"},
+                            {"text": "Cancel", "callback_data": f"reject_sub_cancel:{sub_id}"},
+                        ]
+                    ]
+                },
+            )
+            return
         try:
             res = await review_submission(
-                sub_id, approve=approve, client=client, points_override=points_override
+                sub_id, approve=True, client=client, points_override=points_override, reviewer_name=full_name
             )
         except HTTPException:
             await client.answer_callback_query(cb_id, text="Submission not found.", show_alert=True)
@@ -2313,15 +2895,11 @@ async def handle_callback_query(
         if res["already_reviewed"]:
             await client.answer_callback_query(cb_id, text=f"Already {res['status']}.", show_alert=True)
             return
-        if approve:
-            await client.answer_callback_query(cb_id, text=f"Approved! Awarded +{res['points_awarded']} pts.")
-            await client.send_text(
-                chat_id,
-                f"Approved {res['user_name']}'s photo (+{res['points_awarded']} pts, new balance: {res['new_balance']} pts).",
-            )
-        else:
-            await client.answer_callback_query(cb_id, text="Rejected (0 pts awarded).")
-            await client.send_text(chat_id, f"Rejected {res['user_name']}'s photo (no points awarded).")
+        await client.answer_callback_query(cb_id, text=f"Approved! Awarded +{res['points_awarded']} pts.")
+        await client.send_text(
+            chat_id,
+            f"Approved {res['user_name']}'s photo (+{res['points_awarded']} pts, new balance: {res['new_balance']} pts).",
+        )
         return
 
     await client.answer_callback_query(cb_id)
@@ -2391,11 +2969,87 @@ async def handle_telegram_update(update: dict[str, Any], client: TelegramClient)
                 "UPDATE users SET pending_upload_mode = NULL, updated_at = ? WHERE telegram_user_id = ?",
                 (utc_now_iso(), user_id),
             )
-        await client.send_text(chat_id, "Cancelled pending upload.", reply_markup=build_main_menu_markup())
+            conn.execute("DELETE FROM bot_state WHERE key = ?", (f"admin_give_points:{user_id}",))
+            menu_markup = build_main_menu_markup(conn, user_id)
+        await client.send_text(chat_id, "Cancelled.", reply_markup=menu_markup)
+        return
+
+    if text.startswith("/givepoints") or text.startswith("/award"):
+        if not is_admin_actor(chat_id, user_id):
+            await client.send_text(chat_id, "Only admins can give points.")
+            return
+        parts = text.split(None, 3)
+        if len(parts) == 1:
+            with get_db() as conn:
+                urows = conn.execute(
+                    "SELECT telegram_user_id, display_name, username, points, points_label FROM users ORDER BY display_name COLLATE NOCASE ASC"
+                ).fetchall()
+            if not urows:
+                await client.send_text(chat_id, "No users found yet.")
+                return
+            kb = []
+            for u in urows:
+                ulbl = get_user_points_label(raw_label=u["points_label"] if "points_label" in u.keys() else "")
+                kb.append([
+                    {
+                        "text": f"👤 {u['display_name']} ({format_points_amount(int(u['points']), ulbl)})",
+                        "callback_data": f"admin_give_user:{u['telegram_user_id']}",
+                    }
+                ])
+            kb.append([{"text": "Cancel", "callback_data": "admin_give_cancel"}])
+            await client.send_text(
+                chat_id,
+                "🎁 Select a user to give points to:\n(Or use: /givepoints <name or @username> <amount> <reason>)",
+                reply_markup={"inline_keyboard": kb},
+            )
+            return
+        if len(parts) < 3:
+            await client.send_text(
+                chat_id,
+                "Usage: /givepoints <@username or name> <amount> <reason>\n"
+                "Example: /givepoints @alice 5 Extra helpful today\n"
+                "Or send just /givepoints to pick a user with buttons.",
+            )
+            return
+        target_query = parts[1].lstrip("@").strip().lower()
+        try:
+            delta_val = int(parts[2])
+        except ValueError:
+            await client.send_text(chat_id, "Please enter a valid whole number for the points amount (e.g. 5 or -2).")
+            return
+        if delta_val == 0:
+            await client.send_text(chat_id, "Amount cannot be 0.")
+            return
+        reason_text = parts[3].strip() if len(parts) >= 4 else "Bonus from admin"
+        with get_db() as conn:
+            all_users = conn.execute(
+                "SELECT telegram_user_id, display_name, username FROM users"
+            ).fetchall()
+        matched = [
+            u for u in all_users
+            if str(u["telegram_user_id"]).lower() == target_query
+            or (u["username"] or "").lower() == target_query
+            or (u["display_name"] or "").lower() == target_query
+            or (u["display_name"] or "").lower().startswith(target_query)
+        ]
+        if not matched:
+            await client.send_text(chat_id, f"Couldn't find a user matching '{parts[1]}'. Send /givepoints with no arguments to pick from a list.")
+            return
+        if len(matched) > 1:
+            names = ", ".join(f"{u['display_name']}" + (f" (@{u['username']})" if u["username"] else "") for u in matched[:5])
+            await client.send_text(chat_id, f"Multiple users matched '{parts[1]}': {names}. Use their @username or send /givepoints to pick from buttons.")
+            return
+        res = await grant_points_with_notification(matched[0]["telegram_user_id"], delta_val, reason_text, client=client)
+        await client.send_text(
+            chat_id,
+            f"✅ Sent {format_points_signed(res['delta'], res['points_label'])} to {res['display_name']}!\n"
+            f"Reason: {res['reason']}\n"
+            f"New Balance: {format_points_amount(res['points'], res['points_label'])}",
+        )
         return
 
     if text.startswith("/addreward"):
-        is_admin = not ADMIN_CHAT_ID or str(chat_id) == ADMIN_CHAT_ID or user_id == ADMIN_CHAT_ID
+        is_admin = is_admin_actor(chat_id, user_id)
         if not is_admin:
             await client.send_text(chat_id, "Only the admin can add new rewards.")
             return
@@ -2433,7 +3087,7 @@ async def handle_telegram_update(update: dict[str, Any], client: TelegramClient)
         return
 
     if text.startswith("/listrewards"):
-        is_admin = not ADMIN_CHAT_ID or str(chat_id) == ADMIN_CHAT_ID or user_id == ADMIN_CHAT_ID
+        is_admin = is_admin_actor(chat_id, user_id)
         if not is_admin:
             await client.send_text(chat_id, "Only the admin can list all rewards.")
             return
@@ -2449,13 +3103,115 @@ async def handle_telegram_update(update: dict[str, Any], client: TelegramClient)
         await client.send_text(chat_id, "\n".join(lines))
         return
 
+    # Admin interactive rejection reason reply
+    if text and not text.startswith("/") and is_admin_actor(chat_id, user_id):
+        with get_db() as conn:
+            rej_row = conn.execute(
+                "SELECT value FROM bot_state WHERE key = ?",
+                (f"admin_reject_reason:{user_id}",),
+            ).fetchone()
+        if rej_row and rej_row["value"]:
+            try:
+                rej_state = json.loads(rej_row["value"])
+            except Exception:
+                rej_state = None
+            if rej_state and rej_state.get("submission_id"):
+                sub_id = int(rej_state["submission_id"])
+                admin_name = rej_state.get("admin_name") or full_name
+                with get_db() as conn:
+                    conn.execute("DELETE FROM bot_state WHERE key = ?", (f"admin_reject_reason:{user_id}",))
+                try:
+                    res = await review_submission(
+                        sub_id, approve=False, client=client, rejection_reason=text.strip(), reviewer_name=admin_name
+                    )
+                except HTTPException:
+                    await client.send_text(chat_id, "Submission not found.")
+                    return
+                if res["already_reviewed"]:
+                    await client.send_text(chat_id, f"That submission was already {res['status']}.")
+                    return
+                await client.send_text(
+                    chat_id,
+                    f"❌ Rejected {res['user_name']}'s submission (0 pts awarded).\nReason sent: {text.strip()}",
+                )
+                return
+
+    # Admin interactive /givepoints text reply (amount / reason)
+    if text and not text.startswith("/") and is_admin_actor(chat_id, user_id):
+        with get_db() as conn:
+            gp_row = conn.execute(
+                "SELECT value FROM bot_state WHERE key = ?",
+                (f"admin_give_points:{user_id}",),
+            ).fetchone()
+        if gp_row and gp_row["value"]:
+            try:
+                gp_state = json.loads(gp_row["value"])
+            except Exception:
+                gp_state = None
+            if gp_state and gp_state.get("target_user_id"):
+                target_uid = str(gp_state["target_user_id"])
+                step = gp_state.get("step", "amount")
+                if step == "amount":
+                    toks = text.split(None, 1)
+                    try:
+                        delta_val = int(toks[0])
+                    except ValueError:
+                        await client.send_text(
+                            chat_id,
+                            "Please enter a whole number first (e.g. 5 or 5 Helped with chores), or send /cancel.",
+                        )
+                        return
+                    if delta_val == 0:
+                        await client.send_text(chat_id, "Amount cannot be 0. Enter a positive or negative number, or /cancel.")
+                        return
+                    if len(toks) > 1 and toks[1].strip():
+                        with get_db() as conn:
+                            conn.execute("DELETE FROM bot_state WHERE key = ?", (f"admin_give_points:{user_id}",))
+                        res = await grant_points_with_notification(target_uid, delta_val, toks[1].strip(), client=client)
+                        await client.send_text(
+                            chat_id,
+                            f"✅ Sent {format_points_signed(res['delta'], res['points_label'])} to {res['display_name']}!\n"
+                            f"Reason: {res['reason']}\n"
+                            f"New Balance: {format_points_amount(res['points'], res['points_label'])}",
+                        )
+                        return
+                    with get_db() as conn:
+                        tuser = conn.execute(
+                            "SELECT display_name, points_label FROM users WHERE telegram_user_id = ?",
+                            (target_uid,),
+                        ).fetchone()
+                        ulbl = get_user_points_label(raw_label=tuser["points_label"] if (tuser and "points_label" in tuser.keys()) else "")
+                        tname = tuser["display_name"] if tuser else target_uid
+                        new_state = json.dumps({"step": "reason", "target_user_id": target_uid, "delta": delta_val})
+                        conn.execute(
+                            "INSERT INTO bot_state(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                            (f"admin_give_points:{user_id}", new_state),
+                        )
+                    await client.send_text(
+                        chat_id,
+                        f"What's the reason for giving {tname} {format_points_signed(delta_val, ulbl)}? (Send /cancel to cancel.)",
+                    )
+                    return
+                elif step == "reason":
+                    delta_val = int(gp_state.get("delta", 0))
+                    with get_db() as conn:
+                        conn.execute("DELETE FROM bot_state WHERE key = ?", (f"admin_give_points:{user_id}",))
+                    res = await grant_points_with_notification(target_uid, delta_val, text.strip(), client=client)
+                    await client.send_text(
+                        chat_id,
+                        f"✅ Sent {format_points_signed(res['delta'], res['points_label'])} to {res['display_name']}!\n"
+                        f"Reason: {res['reason']}\n"
+                        f"New Balance: {format_points_amount(res['points'], res['points_label'])}",
+                    )
+                    return
+
     # Admin zero-storage Telegram audio capture for quest tasks
     admin_audio_obj = (
         message.get("audio")
         or message.get("voice")
         or (message.get("document") if str((message.get("document") or {}).get("mime_type", "")).startswith("audio/") else None)
     )
-    if admin_audio_obj and (not ADMIN_CHAT_ID or str(chat_id) == ADMIN_CHAT_ID or user_id == ADMIN_CHAT_ID):
+    if admin_audio_obj and is_admin_actor(chat_id, user_id):
         with get_db() as conn:
             cap_row = conn.execute("SELECT value FROM bot_state WHERE key = 'admin_audio_capture'").fetchone()
             if cap_row and cap_row["value"]:
@@ -2537,23 +3293,36 @@ async def handle_telegram_update(update: dict[str, Any], client: TelegramClient)
             quest_item_id = int(upload_mode.split(":", 1)[1])
         except ValueError:
             quest_item_id = 0
+        now_check = utc_now_iso()
         with get_db() as conn:
             item = conn.execute(
                 """
-                SELECT qi.*, dq.telegram_user_id
+                SELECT qi.*, dq.telegram_user_id, dq.window_end
                 FROM daily_quest_items qi
                 JOIN daily_quests dq ON dq.id = qi.quest_id
                 WHERE qi.id = ?
                 """,
                 (quest_item_id,),
             ).fetchone()
-        if not item or str(item["telegram_user_id"]) != user_id:
+        is_expired = bool(
+            item
+            and (item["status"] == "expired" or (item["window_end"] and item["window_end"] <= now_check))
+        )
+        if not item or str(item["telegram_user_id"]) != user_id or is_expired:
             with get_db() as conn:
+                if item and is_expired and item["status"] == "pending":
+                    conn.execute("UPDATE daily_quest_items SET status = 'expired' WHERE id = ?", (quest_item_id,))
                 conn.execute(
                     "UPDATE users SET pending_upload_mode = NULL, updated_at = ? WHERE telegram_user_id = ?",
-                    (utc_now_iso(), user_id),
+                    (now_check, user_id),
                 )
-            await client.send_text(chat_id, "That quest task is no longer active. Please pick an option from /menu.")
+                menu_markup = build_main_menu_markup(conn, user_id)
+            msg_text = (
+                "⏰ That quest has expired! Tap 📋 Tasks below for today's active tasks."
+                if is_expired
+                else "That quest task is no longer active. Please pick an option from /menu."
+            )
+            await client.send_text(chat_id, msg_text, reply_markup=menu_markup)
             return
 
         if is_video or is_video_note:
@@ -2586,7 +3355,8 @@ async def handle_telegram_update(update: dict[str, Any], client: TelegramClient)
             )
             menu_markup = build_main_menu_markup(conn, user_id)
 
-        if ADMIN_CHAT_ID:
+        admin_ids = get_admin_chat_ids()
+        if admin_ids:
             handle = f" (@{username})" if username else ""
             media_word = "video" if (is_video or is_video_note) else "photo"
             admin_cap = (
@@ -2597,30 +3367,37 @@ async def handle_telegram_update(update: dict[str, Any], client: TelegramClient)
             )
             if caption:
                 admin_cap += f"\nCaption: {caption}"
-            try:
-                if is_video:
-                    await client.send_video_id(
-                        ADMIN_CHAT_ID,
-                        file_id,
-                        caption=admin_cap,
-                        reply_markup=build_approval_markup(sub_id),
-                    )
-                elif is_video_note:
-                    await client.send_video_note_id(ADMIN_CHAT_ID, file_id)
-                    await client.send_text(
-                        ADMIN_CHAT_ID,
-                        admin_cap,
-                        reply_markup=build_approval_markup(sub_id),
-                    )
-                else:
-                    await client.send_photo_file(
-                        ADMIN_CHAT_ID,
-                        UPLOADS_DIR / local_filename,
-                        caption=admin_cap,
-                        reply_markup=build_approval_markup(sub_id),
-                    )
-            except Exception as exc:
-                logger.error("Failed to forward quest task %s to ADMIN_CHAT_ID: %s", media_word, exc)
+            for aid in admin_ids:
+                try:
+                    if is_video:
+                        sent_res = await client.send_video_id(
+                            aid,
+                            file_id,
+                            caption=admin_cap,
+                            reply_markup=build_approval_markup(sub_id),
+                        )
+                        if isinstance(sent_res, dict) and sent_res.get("message_id"):
+                            record_admin_review_message("submission", sub_id, aid, sent_res["message_id"], admin_cap, is_caption=True)
+                    elif is_video_note:
+                        await client.send_video_note_id(aid, file_id)
+                        sent_res = await client.send_text(
+                            aid,
+                            admin_cap,
+                            reply_markup=build_approval_markup(sub_id),
+                        )
+                        if isinstance(sent_res, dict) and sent_res.get("message_id"):
+                            record_admin_review_message("submission", sub_id, aid, sent_res["message_id"], admin_cap, is_caption=False)
+                    else:
+                        sent_res = await client.send_photo_file(
+                            aid,
+                            UPLOADS_DIR / local_filename,
+                            caption=admin_cap,
+                            reply_markup=build_approval_markup(sub_id),
+                        )
+                        if isinstance(sent_res, dict) and sent_res.get("message_id"):
+                            record_admin_review_message("submission", sub_id, aid, sent_res["message_id"], admin_cap, is_caption=True)
+                except Exception as exc:
+                    logger.error("Failed to forward quest task %s to admin %s: %s", media_word, aid, exc)
 
         media_label = "video" if (is_video or is_video_note) else "photo"
         await client.send_text(
@@ -2667,7 +3444,8 @@ async def handle_telegram_update(update: dict[str, Any], client: TelegramClient)
                 )
             menu_markup = build_main_menu_markup(conn, user_id)
 
-        if ADMIN_CHAT_ID:
+        admin_ids = get_admin_chat_ids()
+        if admin_ids:
             handle = f" (@{username})" if username else ""
             header_label = "Clothing selection verification" if is_clothing_sel else "Verification picture"
             admin_cap = (
@@ -2676,15 +3454,18 @@ async def handle_telegram_update(update: dict[str, Any], client: TelegramClient)
             )
             if caption:
                 admin_cap += f"\nCaption: {caption}"
-            try:
-                await client.send_photo_file(
-                    ADMIN_CHAT_ID,
-                    UPLOADS_DIR / local_filename,
-                    caption=admin_cap,
-                    reply_markup=build_clothing_verify_markup(sub_id, pts),
-                )
-            except Exception as exc:
-                logger.error("Failed to forward verification photo to ADMIN_CHAT_ID: %s", exc)
+            for aid in admin_ids:
+                try:
+                    sent_res = await client.send_photo_file(
+                        aid,
+                        UPLOADS_DIR / local_filename,
+                        caption=admin_cap,
+                        reply_markup=build_clothing_verify_markup(sub_id, pts),
+                    )
+                    if isinstance(sent_res, dict) and sent_res.get("message_id"):
+                        record_admin_review_message("submission", sub_id, aid, sent_res["message_id"], admin_cap, is_caption=True)
+                except Exception as exc:
+                    logger.error("Failed to forward verification photo to admin %s: %s", aid, exc)
 
         confirm_label = "Clothing selection verification picture" if is_clothing_sel else "Verification picture"
         await client.send_text(
@@ -2694,8 +3475,20 @@ async def handle_telegram_update(update: dict[str, Any], client: TelegramClient)
         )
         return
 
-    # Upload clothing (goes straight into user's album, NO points and NO approval needed)
+    # Upload clothing (ONLY allowed when admin has enabled clothing uploads for this user)
     with get_db() as conn:
+        if not is_clothing_upload_enabled(conn, user_id):
+            conn.execute(
+                "UPDATE users SET pending_upload_mode = NULL, updated_at = ? WHERE telegram_user_id = ?",
+                (utc_now_iso(), user_id),
+            )
+            menu_markup = build_main_menu_markup(conn, user_id)
+            await client.send_text(
+                chat_id,
+                "📷 Clothing uploads are currently turned off, so this photo was NOT added to your wardrobe.\n\nIf this is a verification photo, tap 📸 Verify Clothing Selection or 📋 Tasks below first, then send your photo!",
+                reply_markup=menu_markup,
+            )
+            return
         existing = conn.execute(
             "SELECT id FROM photos WHERE telegram_file_unique_id = ?", (file_unique_id,)
         ).fetchone()
@@ -2834,45 +3627,43 @@ async def send_quest_to_user(
                     )
             except Exception as exc:
                 logger.error("Failed sending quest audio to user %s: %s", uid, exc)
-        if ADMIN_CHAT_ID and str(chat_id) != ADMIN_CHAT_ID:
+        admin_ids = get_admin_chat_ids(exclude_chat_id=chat_id)
+        if admin_ids:
             u_name = user_row["display_name"] if "display_name" in user_row.keys() else uid
             u_handle = f" (@{user_row['username']})" if ("username" in user_row.keys() and user_row["username"]) else ""
             admin_lines = [f"📋 Daily Quest sent to {u_name}{u_handle} ({quest_date}):"]
             for idx, it in enumerate(items, start=1):
                 admin_lines.append(f"{idx}. [{it['category_name']}] {it['task_title']}")
-            try:
-                await client.send_text(ADMIN_CHAT_ID, "\n".join(admin_lines))
-            except Exception as exc:
-                logger.error("Failed notifying admin about daily quest for %s: %s", uid, exc)
+            await notify_admins_text(client, "\n".join(admin_lines), exclude_chat_id=chat_id, log_label=f"daily quest for {uid}")
     return {"telegram_user_id": uid, "sent": True, "task_count": len(items), "quest_id": quest["id"]}
 
 
 async def dispatch_due_daily_quests(
     client: TelegramClient, now_et: Optional[datetime] = None
 ) -> list[dict[str, Any]]:
-    cur_et = now_et or now_eastern()
+    ref_utc = (now_et or now_eastern()).astimezone(timezone.utc)
+    due_pairs: list[tuple[sqlite3.Row, str]] = []
     with get_db() as conn:
         settings = get_settings(conn)
         send_hour = settings.get("quest_send_hour_et", 6)
-        if cur_et.hour < send_hour:
-            return []
-        quest_date = today_eastern_str(cur_et)
-        users = conn.execute(
-            """
-            SELECT u.* FROM users u
-            WHERE u.quests_enabled = 1
-              AND NOT EXISTS (
-                  SELECT 1 FROM daily_quests dq
-                  WHERE dq.telegram_user_id = u.telegram_user_id AND dq.quest_date = ?
-              )
-            """,
-            (quest_date,),
-        ).fetchall()
+        users = conn.execute("SELECT * FROM users WHERE quests_enabled = 1").fetchall()
+        for u in users:
+            user_tz = u["timezone"] if ("timezone" in u.keys() and u["timezone"]) else DEFAULT_USER_TIMEZONE
+            user_now = ref_utc.astimezone(get_user_tz(user_tz))
+            if user_now.hour < send_hour:
+                continue
+            user_quest_date = user_now.strftime("%Y-%m-%d")
+            exists = conn.execute(
+                "SELECT 1 FROM daily_quests WHERE telegram_user_id = ? AND quest_date = ?",
+                (str(u["telegram_user_id"]), user_quest_date),
+            ).fetchone()
+            if not exists:
+                due_pairs.append((u, user_quest_date))
 
     results = []
-    for u in users:
+    for u, user_quest_date in due_pairs:
         try:
-            res = await send_quest_to_user(client, u, quest_date, force_reroll=False)
+            res = await send_quest_to_user(client, u, user_quest_date, force_reroll=False)
             results.append(res)
         except Exception as exc:
             logger.error("Failed sending daily quest to user %s: %s", u["telegram_user_id"], exc)
@@ -2882,25 +3673,27 @@ async def dispatch_due_daily_quests(
 async def dispatch_due_nudges(
     client: TelegramClient, now_et: Optional[datetime] = None
 ) -> list[str]:
-    cur_et = now_et or now_eastern()
+    ref_utc = (now_et or now_eastern()).astimezone(timezone.utc)
     with get_db() as conn:
         settings = get_settings(conn)
         if not settings.get("nudge_enabled", 1):
             return []
         nudge_hour = settings.get("nudge_hour_et", 18)
-        if cur_et.hour < nudge_hour:
-            return []
-        quest_date = today_eastern_str(cur_et)
         nudge_text = get_text_setting(conn, "nudge_message").strip()
-        quests = conn.execute(
+        candidate_quests = conn.execute(
             """
-            SELECT dq.id, dq.telegram_user_id, u.chat_id
+            SELECT dq.id, dq.telegram_user_id, dq.quest_date, u.chat_id, u.timezone
             FROM daily_quests dq
             JOIN users u ON u.telegram_user_id = dq.telegram_user_id
-            WHERE dq.quest_date = ? AND dq.nudge_sent = 0 AND u.quests_enabled = 1
-            """,
-            (quest_date,),
+            WHERE dq.nudge_sent = 0 AND u.quests_enabled = 1
+            """
         ).fetchall()
+        quests = []
+        for q in candidate_quests:
+            user_tz = q["timezone"] if ("timezone" in q.keys() and q["timezone"]) else DEFAULT_USER_TIMEZONE
+            user_now = ref_utc.astimezone(get_user_tz(user_tz))
+            if user_now.hour >= nudge_hour and q["quest_date"] == user_now.strftime("%Y-%m-%d"):
+                quests.append(q)
 
         to_send = []
         for q in quests:
@@ -2929,6 +3722,8 @@ async def quest_scheduler_loop(stop_event: asyncio.Event) -> None:
     logger.info("Quest & nudge scheduler started (America/New_York).")
     while not stop_event.is_set():
         try:
+            with get_db() as conn:
+                expire_overdue_quests(conn)
             await dispatch_due_daily_quests(tg_client)
             await dispatch_due_nudges(tg_client)
         except asyncio.CancelledError:
@@ -3046,6 +3841,15 @@ class RewardCreate(BaseModel):
     cost: int = 10
     rarity: Literal["basic", "uncommon", "rare"] = "basic"
     includes_lockbox_code: bool = False
+    grants_streak_freeze: bool = False
+
+
+class UserClothingUploadToggleRequest(BaseModel):
+    enabled: bool
+
+
+class SubmissionRejectRequest(BaseModel):
+    reason: str = ""
 
 
 class SettingsUpdate(BaseModel):
@@ -3074,6 +3878,11 @@ class RewardRarityUpdate(BaseModel):
 class PointsAdjustRequest(BaseModel):
     delta: int
     reason: str = "Manual adjustment"
+    notify_user: bool = False
+
+
+class UserPointsLabelUpdate(BaseModel):
+    points_label: str = ""
 
 
 @app.get("/")
@@ -3104,7 +3913,7 @@ def api_status():
     return {
         "bot_configured": bool(tg_client.token),
         "target_configured": bool(TARGET_CHAT_ID),
-        "admin_configured": bool(ADMIN_CHAT_ID),
+        "admin_configured": bool(get_admin_chat_ids()),
         "password_enabled": bool(WEB_PASSWORD),
         "target_chat_id": TARGET_CHAT_ID if TARGET_CHAT_ID else None,
         "total_photos": total_photos,
@@ -3454,8 +4263,8 @@ def api_create_reward(req: RewardCreate):
         raise HTTPException(status_code=400, detail="Cost must be 0 or greater.")
     with get_db() as conn:
         cur = conn.execute(
-            "INSERT INTO rewards (title, description, cost, base_cost, times_redeemed, rarity, includes_lockbox_code, active, created_at) VALUES (?, ?, ?, ?, 0, ?, ?, 1, ?)",
-            (title, req.description.strip(), req.cost, req.cost, normalize_rarity(req.rarity), 1 if req.includes_lockbox_code else 0, utc_now_iso()),
+            "INSERT INTO rewards (title, description, cost, base_cost, times_redeemed, rarity, includes_lockbox_code, grants_streak_freeze, active, created_at) VALUES (?, ?, ?, ?, 0, ?, ?, ?, 1, ?)",
+            (title, req.description.strip(), req.cost, req.cost, normalize_rarity(req.rarity), 1 if req.includes_lockbox_code else 0, 1 if req.grants_streak_freeze else 0, utc_now_iso()),
         )
         row = conn.execute("SELECT * FROM rewards WHERE id = ?", (cur.lastrowid,)).fetchone()
     return dict(row)
@@ -3632,12 +4441,18 @@ def api_list_users():
                 "display_name": u["display_name"],
                 "username": u["username"],
                 "points": u["points"],
+                "points_label": (u["points_label"] or "").strip() if "points_label" in u.keys() else "",
                 "photo_count": u["photo_count"],
                 "sent_today_count": u["sent_today_count"],
                 "current_choices": choice_titles,
+                "is_admin": bool(u["is_admin"]) if "is_admin" in u.keys() else False,
+                "is_env_admin": (str(u["chat_id"] or "") in parse_env_admin_ids() or str(u["telegram_user_id"] or "") in parse_env_admin_ids()),
                 "quests_enabled": bool(u["quests_enabled"]),
                 "excluded_quest_category_ids": excluded_cats_by_user.get(u["telegram_user_id"], []),
                 "quest_streak": int(u["quest_streak"]),
+                "streak_freezes": int(u["streak_freezes"]) if ("streak_freezes" in u.keys() and u["streak_freezes"]) else 0,
+                "clothing_upload_enabled": bool(u["clothing_upload_enabled"]) if "clothing_upload_enabled" in u.keys() else False,
+                "timezone": (u["timezone"] if ("timezone" in u.keys() and u["timezone"]) else DEFAULT_USER_TIMEZONE),
                 "best_quest_streak": int(u["best_quest_streak"]),
                 "last_completed_quest_date": u["last_completed_quest_date"],
                 "lockbox_device_id": u["lockbox_device_id"] or "",
@@ -3663,7 +4478,12 @@ def api_list_users():
 
 
 @app.post("/api/users/{telegram_user_id}/points")
-def api_adjust_user_points(telegram_user_id: str, req: PointsAdjustRequest):
+async def api_adjust_user_points(telegram_user_id: str, req: PointsAdjustRequest):
+    if req.notify_user:
+        res = await grant_points_with_notification(
+            telegram_user_id, req.delta, req.reason.strip() or "Manual adjustment", client=tg_client
+        )
+        return {"telegram_user_id": telegram_user_id, "points": res["points"], "notified": True}
     with get_db() as conn:
         row = conn.execute(
             "SELECT telegram_user_id FROM users WHERE telegram_user_id = ?", (telegram_user_id,)
@@ -3671,7 +4491,71 @@ def api_adjust_user_points(telegram_user_id: str, req: PointsAdjustRequest):
         if not row:
             raise HTTPException(status_code=404, detail="User not found")
         new_balance = adjust_user_points(conn, telegram_user_id, req.delta, req.reason.strip() or "Manual adjustment")
-    return {"telegram_user_id": telegram_user_id, "points": new_balance}
+    return {"telegram_user_id": telegram_user_id, "points": new_balance, "notified": False}
+
+
+class UserTimezoneUpdateRequest(BaseModel):
+    timezone: str
+
+
+@app.put("/api/users/{telegram_user_id}/timezone")
+def api_update_user_timezone(telegram_user_id: str, req: UserTimezoneUpdateRequest):
+    tz_name = (req.timezone or "").strip() or DEFAULT_USER_TIMEZONE
+    try:
+        ZoneInfo(tz_name)
+    except Exception:
+        raise HTTPException(status_code=400, detail=f"Invalid IANA timezone: {tz_name}")
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT telegram_user_id, display_name FROM users WHERE telegram_user_id = ?",
+            (telegram_user_id,),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="User not found")
+        conn.execute(
+            "UPDATE users SET timezone = ?, updated_at = ? WHERE telegram_user_id = ?",
+            (tz_name, utc_now_iso(), telegram_user_id),
+        )
+    return {"ok": True, "telegram_user_id": telegram_user_id, "timezone": tz_name}
+
+
+@app.put("/api/users/{telegram_user_id}/clothing-upload")
+def api_toggle_user_clothing_upload(telegram_user_id: str, req: UserClothingUploadToggleRequest):
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT telegram_user_id, display_name FROM users WHERE telegram_user_id = ?", (telegram_user_id,)
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="User not found")
+        conn.execute(
+            "UPDATE users SET clothing_upload_enabled = ?, updated_at = ? WHERE telegram_user_id = ?",
+            (1 if req.enabled else 0, utc_now_iso(), telegram_user_id),
+        )
+    return {
+        "telegram_user_id": telegram_user_id,
+        "display_name": row["display_name"],
+        "clothing_upload_enabled": bool(req.enabled),
+    }
+
+
+@app.patch("/api/users/{telegram_user_id}/points-label")
+def api_set_user_points_label(telegram_user_id: str, req: UserPointsLabelUpdate):
+    label = (req.points_label or "").strip()[:40]
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT telegram_user_id, display_name FROM users WHERE telegram_user_id = ?", (telegram_user_id,)
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="User not found")
+        conn.execute(
+            "UPDATE users SET points_label = ?, updated_at = ? WHERE telegram_user_id = ?",
+            (label, utc_now_iso(), telegram_user_id),
+        )
+    return {
+        "telegram_user_id": telegram_user_id,
+        "display_name": row["display_name"],
+        "points_label": label or "Points",
+    }
 
 
 @app.get("/api/redemptions")
@@ -3769,13 +4653,19 @@ async def api_approve_submission(
     if pts_override is not None and (pts_override < 0 or pts_override > 1000):
         raise HTTPException(status_code=400, detail="Points must be between 0 and 1000")
     return await review_submission(
-        submission_id, approve=True, client=tg_client, points_override=pts_override
+        submission_id, approve=True, client=tg_client, points_override=pts_override, reviewer_name="Dashboard Admin"
     )
 
 
 @app.post("/api/submissions/{submission_id}/reject")
-async def api_reject_submission(submission_id: int):
-    return await review_submission(submission_id, approve=False, client=tg_client)
+async def api_reject_submission(
+    submission_id: int,
+    payload: Optional[SubmissionRejectRequest] = None,
+):
+    reason = payload.reason.strip() if payload else ""
+    return await review_submission(
+        submission_id, approve=False, client=tg_client, rejection_reason=reason, reviewer_name="Dashboard Admin"
+    )
 
 
 @app.get("/api/backup/db")
@@ -4025,8 +4915,9 @@ class TelegramAudioCaptureRequest(BaseModel):
 
 @app.post("/api/quest-tasks/{task_id}/audio/telegram-capture")
 async def api_start_telegram_audio_capture(task_id: int, req: TelegramAudioCaptureRequest):
-    if not ADMIN_CHAT_ID:
-        raise HTTPException(status_code=400, detail="ADMIN_CHAT_ID is not configured in Railway.")
+    admin_ids = get_admin_chat_ids()
+    if not admin_ids:
+        raise HTTPException(status_code=400, detail="No admin is configured yet (set ADMIN_CHAT_ID in Railway or mark a user as Admin).")
     target_uid = (req.telegram_user_id or "").strip()
     with get_db() as conn:
         trow = conn.execute(
@@ -4059,12 +4950,13 @@ async def api_start_telegram_audio_capture(task_id: int, req: TelegramAudioCaptu
             (cap_payload,),
         )
     if tg_client.configured:
-        await tg_client.send_text(
-            ADMIN_CHAT_ID,
+        await notify_admins_text(
+            tg_client,
             f"🎧 Ready to save audio for [{trow['category_name']}] {trow['title']}\n"
             f"Target: {target_label}\n\n"
             f"Send one or more audio files right here in Telegram — they stay on Telegram's servers (0 bytes on Railway). Tap Done when finished:",
             reply_markup={"inline_keyboard": [[{"text": "✅ Done Adding Audio", "callback_data": "action:done_audio_capture"}]]},
+            log_label="audio capture prompt",
         )
     return {"status": "listening", "task_id": task_id, "target_label": target_label}
 
@@ -4183,7 +5075,6 @@ async def api_add_custom_quest_task(telegram_user_id: str, req: CustomQuestTaskC
     if not title:
         raise HTTPException(status_code=400, detail="Task description cannot be empty")
     now = utc_now_iso()
-    quest_date = today_eastern_str()
     with get_db() as conn:
         user = conn.execute(
             "SELECT * FROM users WHERE telegram_user_id = ?", (telegram_user_id,)
@@ -4194,7 +5085,10 @@ async def api_add_custom_quest_task(telegram_user_id: str, req: CustomQuestTaskC
         if not quest:
             settings = get_settings(conn)
             send_hour = settings.get("quest_send_hour_et", 6)
-            window_start, window_end = quest_window_for_date(quest_date, send_hour=send_hour)
+            tz_row = conn.execute("SELECT timezone FROM users WHERE telegram_user_id = ?", (telegram_user_id,)).fetchone()
+            user_tz = (tz_row["timezone"] if (tz_row and tz_row["timezone"]) else DEFAULT_USER_TIMEZONE)
+            quest_date = current_quest_date_str(send_hour=send_hour, tz_name=user_tz)
+            window_start, window_end = quest_window_for_date(quest_date, send_hour=send_hour, tz_name=user_tz)
             cur = conn.execute(
                 """
                 INSERT INTO daily_quests (telegram_user_id, quest_date, window_start, window_end, bonus_awarded, streak_bonus_awarded, nudge_sent, created_at)
@@ -4246,10 +5140,11 @@ def api_delete_quest_item(item_id: int):
 
 @app.post("/api/quests/send-now")
 async def api_send_quests_now(req: Optional[QuestSendNowRequest] = None):
-    quest_date = today_eastern_str()
     target_uid = req.telegram_user_id if req else None
     force_reroll = req.force_reroll if req else False
     with get_db() as conn:
+        send_hour = get_settings(conn).get("quest_send_hour_et", 6)
+        quest_date = current_quest_date_str(send_hour=send_hour)
         if target_uid:
             users = conn.execute(
                 "SELECT * FROM users WHERE telegram_user_id = ?", (target_uid,)
@@ -4278,6 +5173,30 @@ def api_lockbox_info():
         "configured": igloo_client.configured,
         "default_device_id": IGLOO_DEFAULT_DEVICE_ID,
         "approval_hours_active": is_lockbox_approval_hours(),
+    }
+
+
+class UserAdminToggleRequest(BaseModel):
+    is_admin: bool
+
+
+@app.put("/api/users/{telegram_user_id}/admin")
+def api_toggle_user_admin(telegram_user_id: str, req: UserAdminToggleRequest):
+    with get_db() as conn:
+        user = conn.execute(
+            "SELECT telegram_user_id, display_name FROM users WHERE telegram_user_id = ?",
+            (telegram_user_id,),
+        ).fetchone()
+        if not user:
+            raise HTTPException(status_code=404, detail="User not found.")
+        conn.execute(
+            "UPDATE users SET is_admin = ?, updated_at = ? WHERE telegram_user_id = ?",
+            (1 if req.is_admin else 0, utc_now_iso(), telegram_user_id),
+        )
+    return {
+        "telegram_user_id": telegram_user_id,
+        "display_name": user["display_name"],
+        "is_admin": bool(req.is_admin),
     }
 
 
