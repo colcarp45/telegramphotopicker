@@ -1079,11 +1079,15 @@ class IglooHomeClient:
             return nxt
 
     async def create_onetime_pin(
-        self, device_id: str, access_name: str = "Telegram User", now_et: Optional[datetime] = None
+        self,
+        device_id: str,
+        access_name: str = "Telegram User",
+        now_et: Optional[datetime] = None,
+        tz_name: Optional[str] = None,
     ) -> dict[str, str]:
-        """Generate an immediate-use Hourly AlgoPIN starting at the top of the current hour (up to 1h in the past)."""
+        """Generate an immediate-use Hourly AlgoPIN starting at the top of the current hour in the lock/user's timezone."""
         token = await self._get_token()
-        cur = now_et or now_eastern()
+        cur = now_for_user(tz_name, now_et) if tz_name else (now_et or now_eastern())
         start_dt = cur.replace(minute=0, second=0, microsecond=0)
         # If >= 45 min past the hour, give a 2-hour window so the user always has at least 15-75 min
         duration_hours = 2 if cur.minute >= 45 else 1
@@ -1099,7 +1103,8 @@ class IglooHomeClient:
         }
         start_str = start_dt.isoformat(timespec="seconds")
         end_str = end_dt.isoformat(timespec="seconds")
-        expires_label = end_dt.strftime("%I:%M %p ET").lstrip("0")
+        tz_abbr = end_dt.tzname() or "ET"
+        expires_label = end_dt.strftime(f"%I:%M %p {tz_abbr}").lstrip("0")
 
         async with httpx.AsyncClient(timeout=20.0) as client:
             resp = await client.post(
@@ -1179,10 +1184,11 @@ async def review_lockbox_request(
         uid = str(req["telegram_user_id"])
         device_id = req["device_id"]
         user = conn.execute(
-            "SELECT chat_id, display_name FROM users WHERE telegram_user_id = ?", (uid,)
+            "SELECT chat_id, display_name, timezone FROM users WHERE telegram_user_id = ?", (uid,)
         ).fetchone()
         user_chat_id = user["chat_id"] if user else uid
         user_name = user["display_name"] if user else uid
+        user_tz = (user["timezone"] if (user and "timezone" in user.keys() and user["timezone"]) else DEFAULT_USER_TIMEZONE)
         igloo_cli = igloo or get_igloo_client_for_user(conn, uid)
 
     now = utc_now_iso()
@@ -1190,7 +1196,7 @@ async def review_lockbox_request(
         if not igloo_cli.configured:
             raise HTTPException(status_code=500, detail="igloohome CLIENT_ID / CLIENT_SECRET not configured.")
         try:
-            pin_info = await igloo_cli.create_onetime_pin(device_id, access_name=f"TG: {user_name}")
+            pin_info = await igloo_cli.create_onetime_pin(device_id, access_name=f"TG: {user_name}", tz_name=user_tz)
         except Exception as exc:
             logger.error("igloohome PIN generation failed for req %s: %s", req_id, exc)
             raise HTTPException(status_code=502, detail=f"igloohome API error: {exc}")
@@ -2640,13 +2646,14 @@ async def handle_callback_query(
         if reward["includes_lockbox_code"]:
             with get_db() as conn:
                 u_lb = conn.execute(
-                    "SELECT lockbox_device_id FROM users WHERE telegram_user_id = ?", (user_id,)
+                    "SELECT lockbox_device_id, timezone FROM users WHERE telegram_user_id = ?", (user_id,)
                 ).fetchone()
                 dev_id = (u_lb["lockbox_device_id"] if u_lb else "") or ""
+                user_tz = (u_lb["timezone"] if (u_lb and "timezone" in u_lb.keys() and u_lb["timezone"]) else DEFAULT_USER_TIMEZONE)
                 user_igloo = get_igloo_client_for_user(conn, user_id)
             if dev_id and user_igloo.configured:
                 try:
-                    pin_info = await user_igloo.create_onetime_pin(dev_id, access_name=f"Reward: {reward['title']}")
+                    pin_info = await user_igloo.create_onetime_pin(dev_id, access_name=f"Reward: {reward['title']}", tz_name=user_tz)
                     pin_code = pin_info["pin"]
                     with get_db() as conn:
                         conn.execute(
@@ -2747,7 +2754,7 @@ async def handle_callback_query(
             return
         else:
             try:
-                pin_info = await user_igloo.create_onetime_pin(dev_id, access_name=f"Auto: {full_name}")
+                pin_info = await user_igloo.create_onetime_pin(dev_id, access_name=f"Auto: {full_name}", tz_name=user_tz)
                 pin_code = pin_info["pin"]
             except Exception as exc:
                 logger.error("After-hours lockbox PIN error for user %s: %s", user_id, exc)
